@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Admin side (needs AWS): install/undo the live kit on a staging box via SSM send-command. Day-to-day use: bin/flash.
+#   flash-admin install        push box/ kit to /opt/flash and run setup.sh (creates your API token if missing)
+#   flash-admin run '<cmd>'    run a shell command on the box as root
+#   flash-admin undo           box/undo.sh (restores deployed code), then delete the SSM secrets
+# Pick the box with FLASH_STAGING=<n> (default 12).
+set -euo pipefail
+export AWS_PROFILE=${AWS_PROFILE:-mit-staging} AWS_REGION=us-west-2
+ENV_NAME=scaler-staging-${FLASH_STAGING:-12}
+KIT=$(cd "$(dirname "$0")/.." && pwd)
+
+instance() {
+  aws ec2 describe-instances --filters "Name=tag:elasticbeanstalk:environment-name,Values=$ENV_NAME" \
+    Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].InstanceId' --output text
+}
+
+remote() {
+  local id cmd
+  id=$(instance)
+  cmd=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript --timeout-seconds 900 \
+    --parameters "$(jq -n --arg s "$(printf "bash <<'__FLASH__'\n%s\n__FLASH__" "$1")" '{commands:[$s], executionTimeout:["900"]}')" --query Command.CommandId --output text)
+  while :; do
+    st=$(aws ssm get-command-invocation --command-id "$cmd" --instance-id "$id" --query Status --output text 2>/dev/null || echo Pending)
+    case $st in Pending|InProgress|Delayed) sleep 0.5 ;; *) break ;; esac
+  done
+  aws ssm get-command-invocation --command-id "$cmd" --instance-id "$id" --query '[StandardOutputContent,StandardErrorContent]' --output text
+  [ "$st" = Success ]
+}
+
+case ${1:-} in
+  install)
+    cfg=${XDG_CONFIG_HOME:-$HOME/.config}/flash; mkdir -p "$cfg"; chmod 700 "$cfg"
+    [ -s "$cfg/token" ] || (umask 077; printf 'flash_%s\n' "$(openssl rand -hex 32)" > "$cfg/token")
+    sha=$(tr -d '\n' < "$cfg/token" | shasum -a 256 | cut -c1-64)
+    arn=$(aws sts get-caller-identity --query Arn --output text)
+    [[ $arn =~ ^arn:aws:sts::[0-9]{12}:[A-Za-z0-9+=,.@/_-]+$ ]] || { echo "unexpected caller ARN" >&2; exit 1; }
+    kit=$(COPYFILE_DISABLE=1 tar --no-xattrs -C "$KIT/box" -czf - . | base64)
+    remote "set -e; mkdir -p /opt/flash; echo '$kit' | base64 -d | tar --no-same-owner -xzf - -C /opt/flash; FLASH_N=${FLASH_STAGING:-12} CONTROL_TOKEN_SHA=$sha CONTROL_TOKEN_ARN=$arn bash /opt/flash/setup.sh" ;;
+  run)
+    remote "${2:?command}" ;;
+  undo)
+    remote "bash /opt/flash/undo.sh" || true
+    aws ssm delete-parameters --names "/scaler/staging/$ENV_NAME/flash-npm-token" ;;
+  *) sed -n '2,6p' "$0"; exit 1 ;;
+esac
