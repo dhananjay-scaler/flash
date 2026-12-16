@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# flash: drive a MIT staging box in flash mode. Staging only; production is never involved.
+# Access = an SSM port-forward (AWS IAM decides who may open it) + a personal flash token.
+#
+#   flash sync [label]        push your working tree (committed + uncommitted, even unpushed) to the box: live in ~2s
+#   flash use <branch|sha>    run latest GitHub branch/sha on the box (e.g. flash use master); your machine fetches it
+#   flash status              what the box runs, last switch log, services, memory
+#   flash rails '<ruby>'      run Ruby in the pre-booted app (instant); '-' reads stdin
+#   flash console             interactive Rails console (lazy, reload! works)
+#   flash curl <path>         authenticated request through the box: status, time, body
+#   flash logs <name> [n]     switch|web|sidekiq|webpack|runner|rails|audit
+#   flash sh '<cmd>'          shell on the box (root)
+#   flash url                 the box's public URL
+#
+#   flash login               set up your token (interactive): paste one, or create and register your own
+#   flash logout | whoami     forget the stored token | show which token the box sees
+#   flash token create <name> --arn <aws-arn[/*]> [--scopes deploy,rails,sh] [--days 30]
+#                             mint a token for a person or bot (needs AWS SSM access); printed once
+#   flash token list | revoke <name>
+#
+# A token is useless on its own: it is bound to one AWS identity (checked on every call with a short-lived
+# signed STS proof from your own AWS credentials), expires, and carries scopes (deploy | rails | sh=root).
+# Token lookup: $FLASH_TOKEN, then $FLASH_TOKEN_FILE, then macOS Keychain, then ~/.config/flash/token.
+# Bots/CI: set FLASH_TOKEN (or FLASH_TOKEN_FILE) from your secret store, plus AWS creds that may port-forward.
+# Code travels from your machine (git objects the box lacks); the box never needs GitHub access.
+# Pick the box with FLASH_STAGING=<n> (default 12).
+set -euo pipefail
+export AWS_PROFILE=${AWS_PROFILE:-mit-staging} AWS_REGION=us-west-2
+N=${FLASH_STAGING:-12}
+ENV_NAME=scaler-staging-$N
+PORT=$((17700 + N))
+CFG=${XDG_CONFIG_HOME:-$HOME/.config}/flash
+URL="https://$N.staging.sclr.ac"
+KEYCHAIN_SERVICE=flash-mit-staging
+mkdir -p "$CFG" && chmod 700 "$CFG"
+
+die() { echo "flash: $*" >&2; exit 1; }
+interactive() { [ -t 0 ] && [ -t 1 ]; }
+
+instance() {
+  aws ec2 describe-instances --filters "Name=tag:elasticbeanstalk:environment-name,Values=$ENV_NAME" \
+    Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].InstanceId' --output text
+}
+
+# --- token handling ---------------------------------------------------------------------------------------
+stored_token() {
+  if [ -n "${FLASH_TOKEN:-}" ]; then printf '%s' "$FLASH_TOKEN"; return; fi
+  if [ -n "${FLASH_TOKEN_FILE:-}" ]; then tr -d '\n' < "$FLASH_TOKEN_FILE"; return; fi
+  if command -v security >/dev/null && security find-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" -w 2>/dev/null; then return; fi
+  [ -s "$CFG/token" ] && tr -d '\n' < "$CFG/token"
+}
+
+token() {
+  local t; t=$(stored_token || true)
+  [ -n "$t" ] && { printf '%s' "$t"; return; }
+  interactive || die "no token. Bots/CI: set FLASH_TOKEN or FLASH_TOKEN_FILE (ask an admin for: flash token create <name>). People: run 'flash login'."
+  echo "flash: no token stored yet, starting 'flash login'." >&2
+  login >&2
+  t=$(stored_token || true)
+  [ -n "$t" ] || die "no token stored; export FLASH_TOKEN for this shell or run 'flash login' again"
+  printf '%s' "$t"
+}
+
+store_token() { # interactive choice of where the token lives
+  local t=$1 choice
+  echo "Where should flash keep your token?"
+  command -v security >/dev/null && echo "  1) macOS Keychain (recommended)"
+  echo "  2) $CFG/token (file, mode 0600)"
+  echo "  3) Don't store it (I'll export FLASH_TOKEN myself)"
+  read -r -p "Choose [$(command -v security >/dev/null && echo 1 || echo 2)]: " choice
+  choice=${choice:-$(command -v security >/dev/null && echo 1 || echo 2)}
+  case $choice in
+    1) security add-generic-password -U -a "$USER" -s "$KEYCHAIN_SERVICE" -w "$t" && echo "Saved in Keychain ($KEYCHAIN_SERVICE)." ;;
+    2) (umask 077; printf '%s\n' "$t" > "$CFG/token") && echo "Saved to $CFG/token." ;;
+    3) echo "Not stored. For this shell:  export FLASH_TOKEN='$t'" ;;
+    *) die "unknown choice" ;;
+  esac
+}
+
+remote() { # run a root command on the box via SSM send-command (admin path; needs ssm:SendCommand)
+  local id cmd st
+  id=$(instance)
+  cmd=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript \
+    --parameters "$(jq -n --arg s "$1" '{commands:[$s]}')" --query Command.CommandId --output text)
+  while :; do
+    st=$(aws ssm get-command-invocation --command-id "$cmd" --instance-id "$id" --query Status --output text 2>/dev/null || echo Pending)
+    case $st in Pending|InProgress|Delayed) sleep 0.5 ;; *) break ;; esac
+  done
+  aws ssm get-command-invocation --command-id "$cmd" --instance-id "$id" --query StandardOutputContent --output text
+  [ "$st" = Success ] || { aws ssm get-command-invocation --command-id "$cmd" --instance-id "$id" --query StandardErrorContent --output text >&2; return 1; }
+}
+
+valid_name() { [[ $1 =~ ^[a-z0-9][a-z0-9._-]{1,40}$ ]] || die "token name must be lowercase letters, digits, . _ - (e.g. alice, bot-ci)"; }
+# Only a whole ARN, optionally ending in /* (any session of one role, for bots). Also keeps the remote shell safe.
+valid_arn() { [[ $1 =~ ^arn:aws:(sts|iam)::[0-9]{12}:[A-Za-z0-9+=,.@/_-]+(/\*)?$ ]] || die "--arn must be a full IAM/STS ARN, optionally ending in /*"; }
+valid_scopes() { [[ $1 =~ ^(deploy|rails|sh)(,(deploy|rails|sh))*$ ]] || die "--scopes: comma list of deploy, rails, sh"; }
+
+token_create() { # name arn scopes days; prints the token once, only its SHA-256 goes to the box
+  local name=$1 arn=$2 scopes=$3 days=$4 t sha exp
+  valid_name "$name"; valid_arn "$arn"; valid_scopes "$scopes"
+  [[ $days =~ ^[0-9]+$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 90 ] || die "--days must be 1..90"
+  t="flash_$(openssl rand -hex 32)"
+  sha=$(printf '%s' "$t" | shasum -a 256 | cut -c1-64)
+  exp=$(( $(date +%s) + days * 86400 ))
+  remote "f=/opt/flash/secrets/tokens; touch \$f; chmod 600 \$f; awk -v n='$name' '\$2==n{x=1}END{exit !x}' \$f && { echo 'name exists: revoke it first'; exit 1; }; echo '$sha $name $exp $scopes $arn' >> \$f; echo 'registered $name ($scopes, $days days, $arn)'" >&2
+  printf '%s' "$t"
+}
+
+proof() { # presigned STS GetCallerIdentity URL from the caller's own AWS creds; reused for 10 of its 15 minutes
+  local f="$CFG/proof-$N" creds
+  if [ -s "$f" ] && [ $(( $(date +%s) - $(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f") )) -lt 600 ]; then cat "$f"; return; fi
+  creds=$(aws configure export-credentials --format process 2>/dev/null) || die "no AWS credentials for the identity proof (aws sso login --profile $AWS_PROFILE)"
+  (umask 077; FLASH_CREDS=$creds python3 - > "$f.tmp" <<'PY'
+import os, json, hmac, hashlib, datetime, urllib.parse as up
+c = json.loads(os.environ["FLASH_CREDS"])
+host, region = "sts.us-west-2.amazonaws.com", "us-west-2"
+amz = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"); day = amz[:8]
+scope = day + "/" + region + "/sts/aws4_request"
+q = {"Action": "GetCallerIdentity", "Version": "2011-06-15", "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+     "X-Amz-Credential": c["AccessKeyId"] + "/" + scope, "X-Amz-Date": amz, "X-Amz-Expires": "900",
+     "X-Amz-SignedHeaders": "host"}
+if c.get("SessionToken"):
+    q["X-Amz-Security-Token"] = c["SessionToken"]
+cq = "&".join(up.quote(k, safe="-_.~") + "=" + up.quote(v, safe="-_.~") for k, v in sorted(q.items()))
+creq = "\n".join(["GET", "/", cq, "host:" + host, "", "host", hashlib.sha256(b"").hexdigest()])
+sts = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashlib.sha256(creq.encode()).hexdigest()])
+k = ("AWS4" + c["SecretAccessKey"]).encode()
+for part in (day, region, "sts", "aws4_request"):
+    k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+print("https://" + host + "/?" + cq + "&X-Amz-Signature=" + hmac.new(k, sts.encode(), hashlib.sha256).hexdigest())
+PY
+  ) && [ -s "$f.tmp" ] && mv "$f.tmp" "$f" || { rm -f "$f.tmp"; die "could not build the AWS identity proof"; }
+  cat "$f"
+}
+
+login() {
+  interactive || die "login is interactive; bots set FLASH_TOKEN/FLASH_TOKEN_FILE instead"
+  local choice t name arn
+  echo "flash login: staging box $ENV_NAME"
+  echo "  1) Paste a token someone gave me"
+  echo "  2) Create my own token (needs your AWS access to staging, e.g. after 'aws sso login')"
+  read -r -p "Choose [2]: " choice
+  case ${choice:-2} in
+    1) read -r -s -p "Token: " t; echo ;;
+    2) arn=$(aws sts get-caller-identity --query Arn --output text) || die "aws sso login --profile $AWS_PROFILE first"
+       read -r -p "Name for this token [$(whoami)]: " name; name=${name:-$(whoami)}
+       echo "Binding it to $arn (scopes deploy,rails; 30 days)."
+       t=$(token_create "$(echo "$name" | tr 'A-Z' 'a-z')" "$arn" deploy,rails 30) ;;
+    *) die "unknown choice" ;;
+  esac
+  [ -n "$t" ] || die "empty token"
+  store_token "$t"
+  FLASH_TOKEN=$t api GET /whoami >/dev/null && echo "Token works on $ENV_NAME."
+}
+
+logout() {
+  command -v security >/dev/null && security delete-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1 && echo "Removed from Keychain."
+  rm -f "$CFG/token" && echo "Removed $CFG/token (if it existed). The token stays valid on the box until: flash token revoke <name>"
+}
+
+# --- transport --------------------------------------------------------------------------------------------
+tunnel() { # opens the SSM port-forward once; later calls reuse it until it idles out
+  curl -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/" && return 0
+  local id; id=$(instance)
+  nohup aws ssm start-session --target "$id" --document-name AWS-StartPortForwardingSession \
+    --parameters "portNumber=7711,localPortNumber=$PORT" > "$CFG/tunnel-$N.log" 2>&1 &
+  for _ in $(seq 1 60); do curl -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/" && return 0; sleep 0.25; done
+  die "tunnel to $ENV_NAME did not open (aws sso login? IAM allows ssm:StartSession? see $CFG/tunnel-$N.log)"
+}
+
+api() { # method path [curl args...]
+  local m=$1 p=$2 t id body code; shift 2
+  t=$(token)
+  id=$(proof)
+  tunnel
+  body=$(mktemp)
+  code=$(curl -sS -X "$m" -H "X-Flash-Token: $t" -H "X-Flash-Identity: $id" -o "$body" -w '%{http_code}' "$@" "http://127.0.0.1:$PORT$p") || true
+  cat "$body"; rm -f "$body"
+  [ "$code" = 401 ] && die "rejected by $ENV_NAME: token unknown/expired/revoked, not allowed for this command, or bound to another AWS identity (see: flash logs audit as admin). Run 'flash login'."
+  [ "$code" = 200 ]
+}
+
+enc() { python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$1"; }
+
+# Packs carry raw objects and are xz'd as one stream (beats git's per-object zlib); xz is on every Amazon Linux box.
+SQUEEZE=xz
+squeeze() { xz "-$1" -T0 -c; }
+
+repo() { cd "$(git rev-parse --show-toplevel)"; git remote get-url origin | grep -q myinterviewtrainer || die "run inside the MIT repo"; }
+
+push() { # <commit> <label>: send the box only the objects it lacks, then switch it to that commit
+  local c=$1 label=$2 have base="" pack apps master s
+  have=$(api GET /have) || die "could not read what $ENV_NAME has"
+  pack=$(mktemp)
+  if ! grep -qx "$c" <<< "$have"; then
+    for s in $have; do git cat-file -e "$s^{commit}" 2>/dev/null && { base=$s; break; }; done
+    if [ -n "$base" ]; then
+      # Thin pack: only objects $c has that $base's tree lacks, delta-compressed against files the box already has.
+      # Both marked shallow so git diffs the two trees instead of walking history.
+      printf -- '--shallow %s\n--shallow %s\n%s\n--not\n%s\n' "$c" "$base" "$c" "$base" \
+        | git -c pack.compression=0 pack-objects --stdout --revs --thin --shallow -q --window=250 --depth=50 | squeeze 9e > "$pack"
+    else
+      echo "first push to $ENV_NAME: sending the files its deploy lacks (one time, ~180 MB)" >&2
+      # The box hashes the files its EB deploy already has; only blobs it lacks (plus all trees) are sent.
+      local boxblobs; boxblobs=$(mktemp)
+      api GET /blobs | xz -dc > "$boxblobs" || die "could not list files already on $ENV_NAME"
+      { git ls-tree -r -t "$c" | awk -F'\t' 'NR == FNR {h[$1] = 1; next} {split($1, f, " "); if (f[2] == "tree" || (f[2] == "blob" && !h[f[3]])) print f[3] " " $2}' "$boxblobs" -
+        git rev-parse "$c^{tree}"; echo "$c"; } | git -c pack.compression=0 pack-objects --stdout -q --window=250 --depth=50 | squeeze 6 > "$pack"
+      rm -f "$boxblobs"
+    fi
+  fi
+  # Apps that differ from master get built on the box; the rest keep coming from the CDN.
+  master=$(git rev-parse -q --verify origin/master || true)
+  apps=$( [ -n "$master" ] && git diff --name-only "$master" "$c" -- frontend/src/apps | cut -d/ -f4 | sort -u | paste -sd, - || true)
+  echo "${label}: ${c:0:10}, sending $(wc -c < "$pack" | awk '{ if ($1 < 1048576) printf "%.1f KB", $1 / 1024; else printf "%.1f MB", $1 / 1048576 }')${base:+ (box has ${base:0:10})}${apps:+, building: $apps}"
+  api POST "/switch?commit=$c&label=$(enc "$label")&apps=$(enc "$apps")&enc=$SQUEEZE" -T "$pack" -H 'Expect:' -H 'Content-Type: application/octet-stream' \
+    || { rm -f "$pack"; exit 1; }
+  rm -f "$pack"; echo "$URL"
+}
+
+case ${1:-} in
+  sync)
+    repo
+    idx=$(mktemp); trap 'rm -f "$idx"' EXIT
+    # Seed from the real index so `add -A` only re-hashes files that changed (a fresh index hashes the whole repo).
+    cp "$(git rev-parse --git-path index)" "$idx"
+    GIT_INDEX_FILE=$idx git add -A
+    tree=$(GIT_INDEX_FILE=$idx git write-tree)
+    label=${2:-"$(git branch --show-current || true)"}; label=${label:-$(git rev-parse --short HEAD)}
+    if [ "$tree" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+      c=$(git rev-parse HEAD)
+    else # local-only snapshot commit of the working tree; HEAD's dates make the same tree give the same sha
+      label="$label+wip@$(hostname -s)"
+      c=$(GIT_AUTHOR_DATE=$(git log -1 --format=%ad --date=raw) GIT_COMMITTER_DATE=$(git log -1 --format=%cd --date=raw) \
+        git commit-tree "$tree" -p HEAD -m "flash: $label")
+    fi
+    push "$c" "$label" ;;
+  use)
+    repo; ref=${2:?branch, tag or sha (e.g. master)}
+    if [[ $ref =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$ref^{commit}" 2>/dev/null; then c=$ref
+    elif git fetch -q origin "$ref" 2>/dev/null; then c=$(git rev-parse FETCH_HEAD)  # latest from GitHub, fetched by you
+    else c=$(git rev-parse --verify -q "$ref^{commit}") || die "unknown ref $ref"; fi
+    push "$c" "$ref" ;;
+  status) api GET /status ;;
+  rails)  code=${2:?ruby code or -}; [ "$code" = - ] && code=$(cat); api POST /rails --data-binary "$code" ;;
+  curl)   api GET "/curl?path=$(enc "${2:-/}")${3:+&method=$3}" ;;
+  logs)   api GET "/logs?name=${2:?name}&n=${3:-80}" ;;
+  sh)     api POST /sh --data-binary "${2:?command}" ;;
+  console)
+    aws ssm start-session --target "$(instance)" --document-name AWS-StartInteractiveCommand --parameters \
+      command="sudo -u webapp bash -c 'cd /var/app/current && source /tmp/paramstore_env.sh && export PATH=/opt/elasticbeanstalk/.rbenv/shims:\$PATH RBENV_VERSION=2.5.9 && exec bundle exec ruby /opt/flash/rails console'" ;;
+  url)    echo "$URL" ;;
+  login)  login ;;
+  logout) logout ;;
+  whoami) api GET /whoami ;;
+  token)
+    case ${2:-} in
+      create)
+        name=${3:?name}; shift 3; arn= scopes=deploy days=30
+        while [ $# -gt 0 ]; do case $1 in --arn) arn=$2 ;; --scopes) scopes=$2 ;; --days) days=$2 ;; *) die "unknown option $1" ;; esac; shift 2; done
+        [ -n "$arn" ] || die "--arn is required: the AWS identity allowed to use this token (bots: their role, e.g. arn:aws:sts::<acct>:assumed-role/<role>/*)"
+        t=$(token_create "$name" "$arn" "$scopes" "$days"); echo; echo "Token for $name (shown once, store it in your secret manager):"; echo "$t" ;;
+      list)   remote "awk '{ printf \"%-16s %-14s expires %s  %s\\n\", \$2, \$4, strftime(\"%F\", \$3), \$5 }' /opt/flash/secrets/tokens 2>/dev/null" ;;
+      revoke) valid_name "${3:?name}"; remote "f=/opt/flash/secrets/tokens; awk -v n='${3}' '\$2==n{x=1}END{exit !x}' \$f || { echo 'no such token'; exit 1; }; awk -v n='${3}' '\$2!=n' \$f > \$f.new && cat \$f.new > \$f && rm \$f.new; echo revoked ${3}" ;;
+      *)      die "usage: flash token create <name> | list | revoke <name>" ;;
+    esac ;;
+  *)      sed -n '2,27p' "$0"; exit 1 ;;
+esac
