@@ -1,0 +1,8 @@
+#!/usr/bin/env ruby
+# `rails console|runner|...` with the flash railtie: lazy loading, reload! works, any branch (main lacks the lazy config).
+Dir.chdir('/var/app/current')
+APP_PATH = '/var/app/current/config/application'.freeze
+require '/var/app/current/config/boot'
+require APP_PATH
+require '/opt/flash/flash_railtie'
+require 'rails/commands'
