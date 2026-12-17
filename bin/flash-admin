@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Admin side (needs AWS): install/undo the live kit on a staging box via SSM send-command. Day-to-day use: bin/flash.
 #   flash-admin install        push box/ kit to /opt/flash and run setup.sh (creates your API token if missing)
+#   flash-admin update         push changed kit files only and restart just the services they affect
 #   flash-admin run '<cmd>'    run a shell command on the box as root
 #   flash-admin undo           box/undo.sh (restores deployed code), then delete the SSM secrets
 # Pick the box with FLASH_STAGING=<n> (default 12).
@@ -36,10 +37,28 @@ case ${1:-} in
     [[ $arn =~ ^arn:aws:sts::[0-9]{12}:[A-Za-z0-9+=,.@/_-]+$ ]] || { echo "unexpected caller ARN" >&2; exit 1; }
     kit=$(COPYFILE_DISABLE=1 tar --no-xattrs -C "$KIT/box" -czf - . | base64)
     remote "set -e; mkdir -p /opt/flash; echo '$kit' | base64 -d | tar --no-same-owner -xzf - -C /opt/flash; FLASH_N=${FLASH_STAGING:-12} CONTROL_TOKEN_SHA=$sha CONTROL_TOKEN_ARN=$arn bash /opt/flash/setup.sh" ;;
+  update)
+    kit=$(COPYFILE_DISABLE=1 tar --no-xattrs -C "$KIT/box" -czf - . | base64)
+    remote "set -u; cd /opt/flash; [ -f control.rb ] || { echo 'flash not installed here: use install'; exit 1; }
+before=\$(md5sum *.rb *.js *.sh config.ru rails 2>/dev/null)
+echo '$kit' | base64 -d | tar --no-same-owner -xzf - -C /opt/flash || exit 1
+changed=\$(diff <(echo \"\$before\") <(md5sum *.rb *.js *.sh config.ru rails 2>/dev/null) | awk '/^>/{print \$3}' | tr '\\n' ' ')
+echo \"changed: \${changed:-nothing}\"
+has() { for f in \"\$@\"; do case \" \$changed \" in *\" \$f \"*) return 0;; esac; done; return 1; }
+has control.rb config.ru control_flash.sh && systemctl restart flash-control && echo 'restarted flash-control'
+has flash_builder.js webpack.flash.js webpack_flash.sh deps.sh && systemctl restart flash-webpack && echo 'restarted flash-webpack'
+has runner_server.rb runner_flash.sh && systemctl try-restart flash-runner && echo 'restarted flash-runner (if running)'
+if has flash_railtie.rb puma_flash.rb web_flash.sh sidekiq_boot.rb sidekiq_flash.sh; then
+  systemctl restart web; systemctl try-restart sidekiq
+  for i in \$(seq 1 90); do c=\$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /var/run/puma/my_app.sock http://localhost/health_check_v3 || true); [ \"\$c\" = 200 ] && break; sleep 1; done
+  echo \"restarted web: HTTP \$c after \${i}s\"
+fi
+has setup.sh && echo 'setup.sh changed: run install to apply unit/env changes'
+true" ;;
   run)
     remote "${2:?command}" ;;
   undo)
     remote "bash /opt/flash/undo.sh" || true
     aws ssm delete-parameters --names "/scaler/staging/$ENV_NAME/flash-npm-token" ;;
-  *) sed -n '2,6p' "$0"; exit 1 ;;
+  *) sed -n '2,7p' "$0"; exit 1 ;;
 esac
