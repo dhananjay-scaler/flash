@@ -56,6 +56,26 @@ function flush() {
   waiters = still;
 }
 
+// App dir for an entry, so its own node_modules get installed before its first build.
+function appDir(name) {
+  const m = name.match(/^frontend\/([^/]+)/);
+  const dir = m && path.join(APP, 'frontend/src/apps', m[1]);
+  return dir && fs.existsSync(path.join(dir, 'package.json')) ? dir : null;
+}
+
+// Once per app per process: lockfiles only change on a switch, and frontend.sh restarts us when deps change.
+const depsDone = new Set();
+function installDeps(names) {
+  names.forEach((n) => {
+    const dir = appDir(n);
+    if (!dir || depsDone.has(dir)) return;
+    depsDone.add(dir);
+    const r = spawnSync('bash', [DEPS, path.relative(APP, dir)], { stdio: 'inherit' });
+    if (r.status !== 0) log(`deps failed for ${dir}: ${r.error ? r.error.message : `exit ${r.status}`}`);
+  });
+}
+installDeps([...wanted]);
+
 const webpack = require(path.join(APP, 'node_modules/webpack'));
 const { config, knownEntries } = require('./webpack.flash.js')(wanted, (compiler) => {
   compiler.hooks.invalid.tap('flash', () => { building = true; });
@@ -85,13 +105,6 @@ const { config, knownEntries } = require('./webpack.flash.js')(wanted, (compiler
 
 const watching = webpack(config).watch(config.watchOptions, (err) => { if (err) { log('webpack fatal', err); process.exit(1); } });
 
-// App dir for an entry, so its own node_modules get installed before its first build.
-function appDir(name) {
-  const m = name.match(/^frontend\/([^/]+)/);
-  const dir = m && path.join(APP, 'frontend/src/apps', m[1]);
-  return dir && fs.existsSync(path.join(dir, 'package.json')) ? dir : null;
-}
-
 function ensure(names, reply) {
   const askedAt = Date.now();
   const firstBuildDone = last.at > 0;
@@ -102,13 +115,7 @@ function ensure(names, reply) {
   const add = names.filter((n) => !wanted.has(n));
   if (add.some((n) => dropped.has(n))) purge = true;
   add.forEach((n) => dropped.delete(n));
-  add.forEach((n) => {
-    const dir = appDir(n);
-    if (dir) {
-      const r = spawnSync('bash', [DEPS, path.relative(APP, dir)], { stdio: 'inherit' });
-      if (r.status !== 0) log(`deps failed for ${dir}: ${r.error ? r.error.message : `exit ${r.status}`}`);
-    }
-  });
+  installDeps(names);
   const apps = names.filter((n) => !ALWAYS.includes(n));
   if (apps.length) {
     recent = keepRecent([...apps, ...recent.filter((n) => !apps.includes(n))]);
