@@ -58,6 +58,20 @@ module Flash
     end
   end
 
+  # Template caching stays on (uncached, Rails globs the disk for every partial on every request); a switch
+  # touches STAMP, and the next request or job drops the cached lookups so edited views are read again.
+  module ViewCache
+    @stamp = nil
+    def self.check
+      s = File.mtime(STAMP).to_f rescue 0
+      return if s == @stamp
+
+      @stamp = s
+      ActionView::LookupContext::DetailsKey.clear
+      [ActionController::Base, (ActionMailer::Base if defined?(ActionMailer))].compact.each { |k| k.view_paths.each { |r| r.clear_cache if r.respond_to?(:clear_cache) } }
+    end
+  end
+
   class Railtie < ::Rails::Railtie
     # Runs right after config/environments/staging.rb, before anything reads these settings.
     initializer 'flash.reload', after: :load_environment_config, before: :load_environment_hook do |app|
@@ -67,6 +81,8 @@ module Flash
       app.config.eager_load = false
       app.config.reload_classes_only_on_change = true
       app.config.file_watcher = Trigger
+      app.config.action_view.cache_template_loading = true
+      app.executor.to_run { Flash::ViewCache.check }
 
       # Flash frontend: /packs-flash/* is built on this box, so serve it here (nginx proxies everything) and keep it relative.
       app.config.public_file_server.enabled = true
