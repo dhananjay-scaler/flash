@@ -7,6 +7,20 @@ as_app() { if [ "$(id -un)" = webapp ]; then env "$@"; else sudo -u webapp -H en
 yarnenv=(PATH="$L/node/bin:/usr/bin:/bin" HOME="$L/run/home" YARN_CACHE_FOLDER="$L/yarn-cache"
   NPM_CONFIG_USERCONFIG="$L/secrets/npmrc" npm_config_userconfig="$L/secrets/npmrc" CI=1 CYPRESS_INSTALL_BINARY=0)
 changed=no
+yarn_in() { (cd "$APP/$1" && as_app "${yarnenv[@]}" yarn install --pure-lockfile --ignore-engines --ignore-scripts --silent \
+  --network-timeout 600000 >/dev/null 2>"$L/run/yarn.err"); }
+# The internal npm-proxy mirrors the public registry and sometimes 502s on a tarball. Retry once with those URLs on
+# the public registry (yarn still checks the lockfile's integrity hashes), then put the lockfile back.
+PROXY=${FLASH_NPM_PROXY:-https://repository.ib10x.com/repository/npm-proxy/}
+public_retry() {
+  local d=$1 lock=$2
+  grep -q "$PROXY" "$L/run/yarn.err" 2>/dev/null && [ "${lock##*/}" = yarn.lock ] || return 1
+  echo "npm proxy failed in $d, retrying from the public registry" >&2
+  as_app cp "$lock" "$lock.flash-orig" && as_app sed -i "s#$PROXY#https://registry.yarnpkg.com/#g" "$lock"
+  yarn_in "$d"; local rc=$?
+  as_app mv -f "$lock.flash-orig" "$lock"
+  return $rc
+}
 for d in "$@"; do
   [ -f "$APP/$d/package.json" ] || continue
   lock="$APP/$d/yarn.lock"; [ -f "$lock" ] || lock="$APP/$d/package.json"
@@ -14,8 +28,7 @@ for d in "$@"; do
   # Same lockfile failed recently: skip; retry after 30 min (proxy 502s are usually transient).
   [ "$(cat "$nm/.flash-failed" 2>/dev/null)" = "$sum" ] && [ -z "$(find "$nm/.flash-failed" -mmin +30 2>/dev/null)" ] && continue
   [ "$(cat "$nm/.flash-lock" 2>/dev/null)" = "$sum" ] && continue
-  if (cd "$APP/$d" && as_app "${yarnenv[@]}" yarn install --pure-lockfile --ignore-engines --ignore-scripts --silent \
-        --network-timeout 600000 >/dev/null 2>"$L/run/yarn.err"); then
+  if yarn_in "$d" || public_retry "$d" "$lock"; then
     rm -rf "$nm/node-sass"  # sass-loader then uses dart-sass; node-sass 4.13 has no Node 14 binary
     as_app mkdir -p "$nm" && echo "$sum" | as_app tee "$nm/.flash-lock" >/dev/null
     changed=yes
