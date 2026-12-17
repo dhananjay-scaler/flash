@@ -69,11 +69,16 @@ FLASH_STAGING=12 bin/flash-admin undo      # restore the deployed tree, remove e
 
 ```
 flash sync [label] | use <branch|sha> | status | warm <app>... | rails '<ruby>' | console
+      migrate status | preview | up --yes | down <version> --yes
       logs switch|web|sidekiq|webpack|runner|rails|audit [n] | sh '<cmd>' | url
       login | logout | whoami | token create|list|revoke
 ```
 
 Pick the box with `FLASH_STAGING=<n>` (default 12).
+
+Migrations are never run by a sync (the slot shares the staging database with others; normal staging deploys skip
+them too). `flash migrate preview` prints the SQL of the pending migrations without applying anything; `up`/`down`
+apply them to the box's configured database and need `--yes`. Data migrations (`db/data`) are not covered.
 
 ## Layout
 
