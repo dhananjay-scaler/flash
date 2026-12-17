@@ -55,6 +55,7 @@ let building = true;
 let started = Date.now();
 let last = { at: 0, startedAt: 0, ms: 0, errors: [], owners: [], entries: [] };
 let waiters = [];
+let changedAt = 0; // last source file change the watcher saw
 // Entries dropped from the build stop being watched, so webpack's module cache can't see edits made meanwhile.
 const dropped = new Set();
 let purge = false;
@@ -97,15 +98,17 @@ function installDeps(names) {
     const dir = appDir(n);
     if (!dir || depsDone.has(dir)) return;
     depsDone.add(dir);
-    const r = spawnSync('bash', [DEPS, path.relative(APP, dir)], { stdio: 'inherit' });
+    const r = spawnSync('bash', [DEPS, path.relative(APP, dir)], { stdio: ['ignore', 'pipe', 'inherit'] });
     if (r.status !== 0) log(`deps failed for ${dir}: ${r.error ? r.error.message : `exit ${r.status}`}`);
+    // New node_modules: the file cache may still hold "not found" from an earlier resolve.
+    if (String(r.stdout).includes('changed')) purge = true;
   });
 }
 installDeps([...wanted]);
 
 const webpack = require(path.join(APP, 'node_modules/webpack'));
 const { config, knownEntries } = require('./webpack.flash.js')(wanted, (compiler) => {
-  compiler.hooks.invalid.tap('flash', () => { building = true; });
+  compiler.hooks.invalid.tap('flash', (file) => { building = true; if (file) changedAt = Date.now(); });
   compiler.hooks.watchRun.tap('flash', () => {
     building = true; started = Date.now();
     if (!purge) return;
@@ -144,13 +147,8 @@ const { config, knownEntries } = require('./webpack.flash.js')(wanted, (compiler
 
 const watching = webpack(config).watch(config.watchOptions, (err) => { if (err) { log('webpack fatal', err); process.exit(1); } });
 
-function ensure(names, reply) {
-  const askedAt = Date.now();
-  const firstBuildDone = last.at > 0;
-  const known = knownEntries();
-  const unknown = firstBuildDone ? names.filter((n) => !known[n]) : [];
-  if (unknown.length) return reply(`unknown ${unknown.join(' ')}`);
-
+// Make these entries part of the build (LRU by app); true if something had to be added.
+function want(names) {
   const add = names.filter((n) => !wanted.has(n));
   if (add.some((n) => dropped.has(n))) purge = true;
   add.forEach((n) => dropped.delete(n));
@@ -165,12 +163,28 @@ function ensure(names, reply) {
     fs.writeFile(STATE, JSON.stringify(recent), () => {});
   }
   if (add.length) { building = true; watching.invalidate(); }
+  return add.length > 0;
+}
 
-  const w = {
-    // Ready once a build that started after an add has finished (or, if nothing was added, once idle).
-    ready: () => !building && last.at > 0 && (!add.length || last.startedAt >= askedAt),
-    done: () => reply(`ok ${last.ms} ${errorsFor(names).length}`),
+function ensure(names, reply) {
+  const firstBuildDone = last.at > 0;
+  const known = knownEntries();
+  const unknown = firstBuildDone ? names.filter((n) => !known[n]) : [];
+  if (unknown.length) return reply(`unknown ${unknown.join(' ')}`);
+
+  const askedAt = Date.now();
+  // Ready once a finished build started after this ask's add and after every file change made before the ask.
+  // Not "once idle": other pages' builds would starve this one while several apps are in use.
+  const w = { after: Math.max(want(names) ? askedAt : 0, changedAt) };
+  w.ready = () => {
+    if (!(last.at > 0) || last.startedAt < w.after) return false;
+    if (names.every((n) => last.entries.includes(n) || wanted.has(n))) return true;
+    // Other pages pushed this app out of the LRU before it was built: put it back and wait for that build.
+    want(names);
+    w.after = Date.now();
+    return false;
   };
+  w.done = () => reply(`ok ${last.ms} ${errorsFor(names).length}`);
   if (w.ready()) w.done(); else waiters.push(w);
 }
 
