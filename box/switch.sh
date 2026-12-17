@@ -65,7 +65,7 @@ has '^config/(application|boot|environment|puma|sidekiq|database|initializers/|e
 : > "$L/run/changed.files"  # empty = reload everything (restart path, or a manual touch)
 
 if has '^db/migrate/'; then
-  lap "migrations in this diff (NOT run; shared staging DB):"
+  lap "migrations in this diff (NOT run; shared staging DB; flash migrate preview|up):"
   [ "$changed" = ALL ] || echo "$changed" | grep '^db/migrate/' | sed 's/^/    /' | tee -a "$LOG"
 fi
 

@@ -9,6 +9,7 @@ require 'json'
 require 'net/http'
 require 'uri'
 require 'cgi'
+require 'fileutils'
 
 L = ENV.fetch('FLASH_HOME', '/opt/flash').freeze
 TOKENS = "#{L}/secrets/tokens".freeze
@@ -174,6 +175,20 @@ server.mount_proc '/' do |req, res|
       # Prebuild entries (e.g. frontend/mba) so the first page view doesn't wait.
       names = q['names'].to_s.split(',').select { |n| n =~ %r{\A(frontend|javascript)/[\w./-]+\z} }
       names.empty? ? ["names=frontend/<app>[,...] required\n", false] : [builder("ensure #{names.join(' ')}", 600), true]
+    when %w[POST /migrate]
+      act, ver = q['action'].to_s, q['version'].to_s
+      if !%w[status preview up down].include?(act) || (act == 'down' && ver !~ /\A\d{1,14}\z/)
+        ["usage: action=status|preview|up|down (down needs version=<digits>)\n", false]
+      elsif %w[up down].include?(act) && q['yes'] != '1'
+        ["#{act} changes the database: re-run with --yes\n", false]
+      else
+        out = runner("FLASH_MIGRATE = [#{act.inspect}, #{ver.inspect}]; load '#{L}/migrate.rb'")
+        ok = out.sub!("FLASH_MIGRATE_OK\n", '') ? true : false
+        out = out.sub(/^=> .*\n\z/, '') # runner's echo of the last value
+        # Running Puma has the old columns cached: reload everything, as after a switch.
+        (File.write("#{L}/run/changed.files", ''); FileUtils.touch("#{L}/reload.stamp")) if ok && %w[up down].include?(act)
+        [out, ok]
+      end
     when %w[POST /rails]
       [runner(req.body.to_s), true]
     when %w[GET /logs]
@@ -182,7 +197,7 @@ server.mount_proc '/' do |req, res|
     when %w[POST /sh]
       sh('bash', '-c', req.body.to_s)
     else
-      ["endpoints: GET /whoami /status /logs?name=&n=  GET /have /blobs  POST /switch?commit=&label= (body: git pack) /warm?names= /rails /sh\n", true]
+      ["endpoints: GET /whoami /status /logs?name=&n=  GET /have /blobs  POST /switch?commit=&label= (body: git pack) /warm?names= /migrate?action=&version=&yes= /rails /sh\n", true]
     end
   res.status = ok ? 200 : 500
   res.body = body
