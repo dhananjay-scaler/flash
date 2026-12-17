@@ -47,6 +47,8 @@ if (process.argv[2] === '--selftest') {
 }
 let recent = [];
 try { recent = keepRecent(JSON.parse(fs.readFileSync(STATE, 'utf8')).filter((n) => typeof n === 'string')); } catch (e) { /* first run */ }
+// A restart (memory cap, switch) cold-builds everything wanted before answering: bring back only the latest app.
+recent = recent.filter((n) => appOf(n) === appOf(recent[0]));
 const wanted = new Set([...ALWAYS, ...recent]);
 
 let building = true;
