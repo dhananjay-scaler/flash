@@ -105,8 +105,8 @@ function ensure(names, reply) {
   add.forEach((n) => {
     const dir = appDir(n);
     if (dir) {
-      const r = spawnSync(DEPS, [path.relative(APP, dir)], { stdio: 'inherit' });
-      if (r.status !== 0) log(`deps failed for ${dir}`);
+      const r = spawnSync('bash', [DEPS, path.relative(APP, dir)], { stdio: 'inherit' });
+      if (r.status !== 0) log(`deps failed for ${dir}: ${r.error ? r.error.message : `exit ${r.status}`}`);
     }
   });
   const apps = names.filter((n) => !ALWAYS.includes(n));
@@ -147,6 +147,7 @@ net.createServer((sock) => {
     const [cmd, ...args] = buf.trim().split(/\s+/);
     if (cmd === 'ensure') ensure(args.filter((n) => /^(frontend|javascript)\/[\w./-]+$/.test(n)), reply);
     else if (cmd === 'settle') settle(reply);
+    else if (cmd === 'entries') reply(Object.keys(knownEntries()).sort().join(' '));
     else if (cmd === 'status') reply(JSON.stringify({ building, wanted: [...wanted], last, rssMB: Math.round(process.memoryUsage().rss / 1048576) }));
     else reply('error unknown command');
   });
