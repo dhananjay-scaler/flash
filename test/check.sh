@@ -9,6 +9,7 @@ fail=0; ok() { echo "ok   $*"; }; bad() { echo "FAIL $*"; fail=1; }
 for f in bin/flash bin/flash-admin box/*.sh; do bash -n "$f" && ok "bash -n $f" || bad "bash -n $f"; done
 for f in box/*.rb box/config.ru box/rails; do $RUBY -c "$f" >/dev/null && ok "ruby -c $f" || bad "ruby -c $f"; done
 command -v node >/dev/null && for f in box/webpack.flash.js box/flash_builder.js; do node --check "$f" && ok "node --check $f" || bad "node --check $f"; done
+command -v node >/dev/null && { node box/flash_builder.js --selftest >/dev/null && ok "builder keeps whole apps (LRU)" || bad "builder keeps whole apps (LRU)"; }
 $RUBY test/rails_hook_test.rb | sed 's/^/     rails: /' && ok "rails on-demand hook" || bad "rails on-demand hook"
 
 T=$(mktemp -d); trap 'kill $pid 2>/dev/null; rm -rf "$T"' EXIT

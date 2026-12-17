@@ -12,13 +12,34 @@ const RUN = process.env.FLASH_RUN || '/opt/flash/run';
 const SOCK = path.join(RUN, 'builder.sock');
 const STATE = path.join(RUN, 'wanted.json');
 const DEPS = process.env.FLASH_DEPS || '/opt/flash/deps.sh';
-const KEEP = Number(process.env.FLASH_BUILDER_APPS || 4); // entries kept live besides base/styles (LRU)
+const KEEP = Number(process.env.FLASH_BUILDER_APPS || 4); // apps (all their entries) kept live besides base/styles (LRU)
 const MAX_MB = Number(process.env.FLASH_BUILDER_MAX_MB || 1400); // exit (systemd restarts) above this RSS
 const ALWAYS = ['frontend/base', 'frontend/styles']; // on every frontend page
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
+// One page pulls many entries of a few apps (frontend/scaler_landing/*, frontend/tracking/*): evict per app, not per entry.
+const appOf = (n) => n.split('/').slice(0, 2).join('/');
+function keepRecent(list) {
+  const apps = [];
+  return list.filter((n) => {
+    const a = appOf(n);
+    if (apps.includes(a)) return true;
+    if (apps.length >= KEEP) return false;
+    apps.push(a);
+    return true;
+  });
+}
+if (process.argv[2] === '--selftest') {
+  const assert = require('assert');
+  const page = ['frontend/sl/common', 'frontend/sl/index', 'frontend/sl/otp', 'frontend/tracking/a', 'frontend/tracking/b', 'frontend/x/y'];
+  assert.deepStrictEqual(keepRecent(page), page, 'a 7-entry page of 3 apps stays whole');
+  assert.deepStrictEqual(keepRecent(['frontend/e/1', 'frontend/d/1', 'frontend/c/1', 'frontend/b/1', 'frontend/a/1', 'frontend/e/2']),
+    ['frontend/e/1', 'frontend/d/1', 'frontend/c/1', 'frontend/b/1', 'frontend/e/2'], 'fifth app evicted, kept app gains entries');
+  console.log('builder selftest ok');
+  process.exit(0);
+}
 let recent = [];
-try { recent = JSON.parse(fs.readFileSync(STATE, 'utf8')).filter((n) => typeof n === 'string').slice(0, KEEP); } catch (e) { /* first run */ }
+try { recent = keepRecent(JSON.parse(fs.readFileSync(STATE, 'utf8')).filter((n) => typeof n === 'string')); } catch (e) { /* first run */ }
 const wanted = new Set([...ALWAYS, ...recent]);
 
 let building = true;
@@ -78,7 +99,7 @@ function ensure(names, reply) {
   });
   const apps = names.filter((n) => !ALWAYS.includes(n));
   if (apps.length) {
-    recent = [...apps, ...recent.filter((n) => !apps.includes(n))].slice(0, KEEP);
+    recent = keepRecent([...apps, ...recent.filter((n) => !apps.includes(n))]);
     wanted.clear();
     [...ALWAYS, ...recent].forEach((n) => wanted.add(n));
     fs.writeFile(STATE, JSON.stringify(recent), () => {});
