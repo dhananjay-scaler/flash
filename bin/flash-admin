@@ -47,7 +47,7 @@ echo \"changed: \${changed:-nothing}\"
 has() { for f in \"\$@\"; do case \" \$changed \" in *\" \$f \"*) return 0;; esac; done; return 1; }
 has control.rb config.ru control_flash.sh && systemctl restart flash-control && echo 'restarted flash-control'
 has flash_builder.js webpack.flash.js webpack_flash.sh deps.sh && systemctl restart flash-webpack && echo 'restarted flash-webpack'
-has runner_server.rb runner_flash.sh && systemctl try-restart flash-runner && echo 'restarted flash-runner (if running)'
+has runner_server.rb runner_flash.sh flash_railtie.rb && systemctl try-restart flash-runner && echo 'restarted flash-runner (if running)'
 if has flash_railtie.rb puma_flash.rb web_flash.sh sidekiq_boot.rb sidekiq_flash.sh; then
   systemctl restart web; systemctl try-restart sidekiq
   for i in \$(seq 1 90); do c=\$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /var/run/puma/my_app.sock http://localhost/health_check_v3 || true); [ \"\$c\" = 200 ] && break; sleep 1; done

@@ -100,8 +100,15 @@ module Flash
       app.config.middleware.insert_after ActionDispatch::DebugExceptions, Flash::BuildGate
     end
 
+    # Outermost, so it also sees errors from middleware that runs outside the executor (Raven, OpenTelemetry).
+    initializer 'flash.autoload_heal', after: :load_config_initializers, before: :build_middleware_stack do |app|
+      app.config.middleware.insert_before 0, Flash::AutoloadHeal
+      app.config.middleware.insert_after ActionDispatch::Reloader, Flash::AutoloadRetry
+    end
+
     config.after_initialize do
       Webpacker::Manifest.prepend(LiveManifest) if defined?(Webpacker::Manifest)
+      Flash.pin_persistent
     end
   end
 
@@ -145,6 +152,55 @@ module Flash
   end
 
   # Turns Building into a self-refreshing page and BuildFailed into the webpack error, instead of a broken page.
+  # Namespaces used by long-lived objects built in initializers and called outside the executor (MIT's OpenTelemetry
+  # span processors run in Rack middleware). Unloading them races with those calls, so they are loaded once and kept;
+  # switch.sh restarts web when their files change.
+  PERSISTENT = { 'MitInstrumentation' => 'app/modules/mit_instrumentation' }.freeze
+  def self.pin_persistent
+    PERSISTENT.each do |name, dir|
+      next unless File.directory?(APP + dir)
+
+      ActiveSupport::Dependencies.autoload_once_paths << APP + dir
+      Dir["#{APP}#{dir}/**/*.rb"].sort.each { |f| require_dependency f }
+      ActiveSupport::Dependencies.autoloaded_constants.reject! { |c| c == name || c.start_with?("#{name}::") }
+    end
+  end
+
+  # If a reload still races with such a call, Rails records a file as loaded while its constant is gone, and every
+  # request fails until the next reload. Clear the loader under the unload lock and retry safe requests once.
+  class AutoloadHeal
+    def initialize(app)
+      @app = app
+    end
+
+    def call(env)
+      @app.call(env)
+    rescue LoadError, NameError => e
+      raise unless e.message.include?('Unable to autoload constant')
+
+      Rails.logger.warn("flash: healing autoload state after: #{e.message[0, 200]}")
+      ActiveSupport::Dependencies.interlock.unloading { ActiveSupport::Dependencies.clear }
+      %w[GET HEAD].include?(env['REQUEST_METHOD']) ? @app.call(env) : [503, { 'Retry-After' => '1' }, ["retry\n"]]
+    end
+  end
+
+  # Rails 5.2 lets a request that is waiting to autoload proceed through another thread's unload; it then checks the
+  # constant on the old parent module and fails with "Unable to autoload constant". A second try resolves it fresh.
+  class AutoloadRetry
+    def initialize(app)
+      @app = app
+    end
+
+    def call(env)
+      @app.call(env)
+    rescue LoadError, NameError => e
+      raise unless e.message.include?('Unable to autoload constant') && %w[GET HEAD].include?(env['REQUEST_METHOD'])
+
+      Rails.logger.warn("flash: retrying after a reload race: #{e.message[0, 160]}")
+      @app.call(env)
+    end
+  end
+
   class BuildGate
     def initialize(app)
       @app = app

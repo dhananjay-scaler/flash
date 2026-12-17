@@ -61,6 +61,7 @@ if has '^Gemfile'; then
   restart=yes
 fi
 has '^config/(application|boot|environment|puma|sidekiq|database|initializers/|environments/staging)' && restart=yes
+has '^app/modules/mit_instrumentation/' && restart=yes  # pinned in flash_railtie.rb (Flash::PERSISTENT)
 [ "$changed" = ALL ] && restart=yes
 : > "$L/run/changed.files"  # empty = reload everything (restart path, or a manual touch)
 

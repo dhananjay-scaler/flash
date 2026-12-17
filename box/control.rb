@@ -111,7 +111,15 @@ def runner(code)
     system('systemctl', 'start', 'flash-runner')
     240.times { break if File.socket?("#{L}/run/runner.sock"); sleep 0.5 }
   end
-  s = UNIXSocket.new("#{L}/run/runner.sock")
+  # A restarted runner leaves its old socket file until it has booted: wait for it to listen.
+  s = nil
+  240.times do
+    s = UNIXSocket.new("#{L}/run/runner.sock")
+    break
+  rescue Errno::ECONNREFUSED, Errno::ENOENT
+    sleep 0.5
+  end
+  return "runner did not come up (see: flash logs runner)\n" unless s
   s.write(code)
   s.close_write
   s.read

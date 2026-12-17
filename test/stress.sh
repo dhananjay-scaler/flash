@@ -94,6 +94,15 @@ s_rapid() { # 5 syncs back to back while pages are being hit
   local n5; n5=$(grep -cE '(^| )5[0-9][0-9]' "$bad"); [ "$n5" = 0 ] || c=1
   report "5 rapid syncs under load: last one wins, no 5xx ($(wc -l < "$bad" | tr -d ' ') checks, $n5 5xx)" $c "$(since "$t")"
 }
+s_reload_storm() { # many code reloads while 4 clients hit pages: the autoload race that broke every request once
+  local codes="$LOG/storm-codes" i t c; : > "$codes"; rm -f "$LOG/storm-stop"
+  for i in 1 2 3 4; do ( while [ ! -f "$LOG/storm-stop" ]; do status / >> "$codes"; echo >> "$codes"; done ) & done
+  t=$(now); for i in $(seq 1 15); do mark "s$i"; sync "storm$i" || break; done
+  wait_for /flash-probe 'probe=s15' 30; c=$?; touch "$LOG/storm-stop"; wait 2>/dev/null
+  local n n5; n=$(grep -c . "$codes"); n5=$(grep -c '^5' "$codes"); [ "$n5" = 0 ] || c=1
+  [ "$(status /)" = 200 ] || c=1
+  report "reload storm: 15 reloads under 4 clients ($n requests, $n5 5xx), box healthy after" $c "$(since "$t")"
+}
 s_webpack_config() {
   printf '\n// flash stress %s\n' "$RANDOM" >> "$WEBPACK"
   local t; t=$(now); sync webpack; sleep 2; wait_code / 200 60; local c=$?; pack_has / 'webpackJsonpFlash' || c=1
@@ -113,7 +122,7 @@ s_delete() {
   local t; t=$(now); sync delete; wait_code /flash-probe 404 60; report "delete the probe files (route gone)" $? "$(since "$t")"
 }
 
-all="new_files edit_model locale ruby_error route_edit css shared_js js_error rapid webpack_config initializer gemfile delete"
+all="new_files edit_model locale ruby_error route_edit css shared_js js_error rapid reload_storm webpack_config initializer gemfile delete"
 for s in ${*:-$all}; do "s_$s"; done
 echo "---- $pass passed, $fail failed"
 [ "$fail" = 0 ]
