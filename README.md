@@ -91,12 +91,22 @@ box/flash_railtie.rb, ...     flash mode for Puma, Sidekiq, runner and console
 box/setup.sh, undo.sh         one-time install and full rollback
 test/check.sh                 offline self-test (RUBY=/usr/bin/ruby test/check.sh), incl. test/rails_hook_test.rb
 test/e2e.sh                   live check from the public URL: edit a view + JS, sync, time until both are visible
-test/stress.sh                14 kinds of MIT changes (routes, locales, errors, scss, shared JS, initializer, Gemfile,
-                              rapid syncs, a reload storm under load) checked from the public URL
+test/stress.sh                17 kinds of MIT changes (routes, locales, errors, scss, Sprockets, shared JS, webpack
+                              config, initializer, Gemfile, jobs, rapid syncs, a reload storm under load) checked from
+                              the public URL; prints the box's own live time next to the public-URL time
+test/buildall.sh              box-side: build every frontend app through the builder; per-app time, memory, own errors
 ```
 
 ## Status
 
-Proof of concept, running on scaler-staging-3. On that box (c6a.large, 4 GB) the e2e test shows a Rails view change
-public 1.6-2.9s after `flash sync` and a frontend change 1.9-4.6s after; the home page renders in ~330ms on the server.
+Proof of concept, running on scaler-staging-3 (Spot c6a.large, 4 GB; a reclaim wipes flash: `flash-admin install`,
+then `flash sync` a master checkout). Measured there on 17-18 Dec 2026:
+
+- A Ruby edit (model, locale, error and recovery) is live on the box 1.5-1.7s after `flash sync`; a route edit 3.5-4s
+  (routes are redrawn only when a routes file changes). SCSS and shared JS rebuild in 0.3-1.7s, live in 1.4-5s.
+- All 94 frontend apps build (test/buildall.sh): median first build 3.7s, p90 26s, builder peak 1.4 GB.
+- A crawl of 638 GET pages from the public URL: no flash errors; 200 pages median 0.5s, p90 2s. The remaining 500s are
+  app bugs on logged-out pages.
+- A reload storm (15 reloads under 4 concurrent clients) and four concurrent crawlers: no 5xx from flash.
+
 Expect rough edges.
