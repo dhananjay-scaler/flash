@@ -11,7 +11,8 @@ for d in "$@"; do
   [ -f "$APP/$d/package.json" ] || continue
   lock="$APP/$d/yarn.lock"; [ -f "$lock" ] || lock="$APP/$d/package.json"
   sum=$(md5sum "$lock" | cut -c1-32); nm="$APP/$d/node_modules"
-  [ "$(cat "$nm/.flash-failed" 2>/dev/null)" = "$sum" ] && continue  # same lockfile already failed: don't retry
+  # Same lockfile failed recently: skip; retry after 30 min (proxy 502s are usually transient).
+  [ "$(cat "$nm/.flash-failed" 2>/dev/null)" = "$sum" ] && [ -z "$(find "$nm/.flash-failed" -mmin +30 2>/dev/null)" ] && continue
   [ "$(cat "$nm/.flash-lock" 2>/dev/null)" = "$sum" ] && continue
   if (cd "$APP/$d" && as_app "${yarnenv[@]}" yarn install --pure-lockfile --ignore-engines --ignore-scripts --silent \
         --network-timeout 600000 >/dev/null 2>"$L/run/yarn.err"); then
