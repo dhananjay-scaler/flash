@@ -46,6 +46,9 @@ let building = true;
 let started = Date.now();
 let last = { at: 0, startedAt: 0, ms: 0, errors: [], entries: [] };
 let waiters = [];
+// Entries dropped from the build stop being watched, so webpack's module cache can't see edits made meanwhile.
+const dropped = new Set();
+let purge = false;
 
 function flush() {
   const still = [];
@@ -56,7 +59,14 @@ function flush() {
 const webpack = require(path.join(APP, 'node_modules/webpack'));
 const { config, knownEntries } = require('./webpack.flash.js')(wanted, (compiler) => {
   compiler.hooks.invalid.tap('flash', () => { building = true; });
-  compiler.hooks.watchRun.tap('flash', () => { building = true; started = Date.now(); });
+  compiler.hooks.watchRun.tap('flash', () => {
+    building = true; started = Date.now();
+    if (!purge) return;
+    // invalidate() reports no changed files, so webpack would reuse its cached reads of the unwatched files.
+    compiler.inputFileSystem.purge();
+    purge = false;
+    log('file cache cleared: a dropped entry came back');
+  });
   compiler.hooks.done.tap('flash', (stats) => {
     const j = stats.toJson({ all: false, errors: true, entrypoints: true });
     last = {
@@ -90,6 +100,8 @@ function ensure(names, reply) {
   if (unknown.length) return reply(`unknown ${unknown.join(' ')}`);
 
   const add = names.filter((n) => !wanted.has(n));
+  if (add.some((n) => dropped.has(n))) purge = true;
+  add.forEach((n) => dropped.delete(n));
   add.forEach((n) => {
     const dir = appDir(n);
     if (dir) {
@@ -100,8 +112,10 @@ function ensure(names, reply) {
   const apps = names.filter((n) => !ALWAYS.includes(n));
   if (apps.length) {
     recent = keepRecent([...apps, ...recent.filter((n) => !apps.includes(n))]);
+    const before = [...wanted];
     wanted.clear();
     [...ALWAYS, ...recent].forEach((n) => wanted.add(n));
+    before.filter((n) => !wanted.has(n)).forEach((n) => dropped.add(n));
     fs.writeFile(STATE, JSON.stringify(recent), () => {});
   }
   if (add.length) { building = true; watching.invalidate(); }
