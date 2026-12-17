@@ -6,6 +6,11 @@ require 'socket'
 require 'tmpdir'
 
 module Rails
+  require 'logger'
+  def self.logger
+    @logger ||= Logger.new(File::NULL)
+  end
+
   class Railtie
     def self.initializer(*); end
 
@@ -90,6 +95,14 @@ page = ->(name) { ->(_env) { m.call.lookup_pack_with_chunks!(name, type: :javasc
 check[m.call.lookup_pack_with_chunks!('frontend/mba', type: :javascript) == ['/packs-flash/js/frontend/mba.js'], 'built entry served from the box, not the CDN']
 check[m.call.lookup_pack_with_chunks!('frontend/mba', type: :stylesheet) == ['/packs-flash/css/frontend/mba.css'], 'css from the box too']
 check[m.call.lookup_pack_with_chunks!('other/thing', type: :javascript) == ['https://cdn/other.js'], 'non-frontend keys still from the deploy']
+live = "#{app}public/packs-flash/manifest.json"
+good = File.read(live)
+shared = m.call
+shared.lookup_pack_with_chunks!('frontend/mba', type: :javascript)
+File.write(live, good[0, 20]) # webpack mid-write
+Thread.new { sleep 0.2; File.write(live, good); File.utime(Time.now + 5, Time.now + 5, live) }
+got = shared.lookup_pack_with_chunks!('frontend/mba', type: :javascript)
+check[got == ['/packs-flash/js/frontend/mba.js'], 'half-written manifest: waits for the full file, never caches the partial read']
 fell_back = begin; m.call.lookup_pack_with_chunks!('frontend/gone', type: :javascript); false; rescue RuntimeError => e; e.message == 'missing entry'; end
 check[fell_back, 'entry the builder does not know: handled by the deploy manifest as before']
 

@@ -337,31 +337,39 @@ module Flash
       return super unless name.to_s.start_with?('frontend/', 'javascript/') && Builder.ensure!(name.to_s) == :built
 
       # Only the box-built manifest: never let a concurrently evicted entry fall back to the deployed CDN copy.
-      data
+      live = data_and_entrypoints.last
       type = { javascript: 'js', stylesheet: 'css' }.fetch(pack_type[:type], pack_type[:type].to_s)
-      entry = (@live_entrypoints || {})[name.to_s] || raise(BuildFailed, "#{name}\n#{Builder.first_error}")
+      entry = live[name.to_s] || raise(BuildFailed, "#{name}\n#{Builder.first_error}")
       # JS-only entries have no css: raise what webpacker raises, which the app's helper rescues.
       entry[type] || raise(Webpacker::Manifest::MissingEntryError, "#{name} has no #{type} in #{LIVE}")
     end
 
     def data
-      key = [config.public_manifest_path, LIVE].map { |f| File.mtime(f).to_f rescue 0 }
-      return @live_data if @live_key == key
-
-      @live_key = key
-      @live_data = merge_live(load)
+      data_and_entrypoints.first
     end
 
     private
 
-    def merge_live(base)
-      return base unless File.exist?(LIVE) && File.directory?("#{APP}frontend/src/apps") # leftovers after an EB deploy
+    # [data, live entrypoints], cached per manifest mtimes as one value: Puma threads share this object, and webpack
+    # rewrites the file in place, so a half-written read is not cached (the next lookup reads it again).
+    def data_and_entrypoints(tries = 40)
+      key = [config.public_manifest_path, LIVE].map { |f| File.mtime(f).to_f rescue 0 }
+      cached = @live
+      return cached[1] if cached && cached[0] == key
+
+      base = load
+      return [base, {}] unless File.exist?(LIVE) && File.directory?("#{APP}frontend/src/apps") # leftovers after an EB deploy
 
       live = JSON.parse(File.read(LIVE))
-      @live_entrypoints = live['entrypoints'] || {}
-      base.merge(live).merge('entrypoints' => (base['entrypoints'] || {}).merge(live['entrypoints'] || {}))
+      entrypoints = live['entrypoints'] || {}
+      value = [base.merge(live).merge('entrypoints' => (base['entrypoints'] || {}).merge(entrypoints)), entrypoints]
+      @live = [key, value]
+      value
     rescue JSON::ParserError
-      base # webpack mid-write; next lookup retries
+      raise if (tries -= 1).zero?
+
+      sleep 0.05 # webpack mid-write
+      data_and_entrypoints(tries)
     end
   end
 end
