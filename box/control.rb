@@ -176,18 +176,13 @@ server.mount_proc '/' do |req, res|
       names.empty? ? ["names=frontend/<app>[,...] required\n", false] : [builder("ensure #{names.join(' ')}", 600), true]
     when %w[POST /rails]
       [runner(req.body.to_s), true]
-    when %w[GET /curl]
-      auth = "#{ENV['STAGING_BASIC_AUTH_NAME']}:#{ENV['STAGING_BASIC_AUTH_PASSWORD']}"
-      out, s = sh('curl', '-s', '-o', "#{L}/run/curl.body", '-w', "HTTP %{http_code} in %{time_total}s\n", '-X', q.fetch('method', 'GET'),
-                  '-H', "Host: #{HOST}", '-H', 'X-Forwarded-Proto: https', '-u', auth, "http://127.0.0.1#{q['path'] || '/'}")
-      [out + File.read("#{L}/run/curl.body", 20_000).to_s, s]
     when %w[GET /logs]
       f = LOGS[q['name'].to_s]
       f ? sh('tail', '-n', q.fetch('n', '80').to_i.to_s, f) : ["logs: #{LOGS.keys.join(', ')}\n", false]
     when %w[POST /sh]
       sh('bash', '-c', req.body.to_s)
     else
-      ["endpoints: GET /whoami /status /curl?path= /logs?name=&n=  GET /have /blobs  POST /switch?commit=&label= (body: git pack) /warm?names= /rails /sh\n", true]
+      ["endpoints: GET /whoami /status /logs?name=&n=  GET /have /blobs  POST /switch?commit=&label= (body: git pack) /warm?names= /rails /sh\n", true]
     end
   res.status = ok ? 200 : 500
   res.body = body

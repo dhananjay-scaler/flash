@@ -8,7 +8,6 @@
 #   flash warm <app>...       prebuild frontend apps so the first page view is instant (pages build on demand)
 #   flash rails '<ruby>'      run Ruby in the pre-booted app (instant); '-' reads stdin
 #   flash console             interactive Rails console (lazy, reload! works)
-#   flash curl <path>         authenticated request through the box: status, time, body
 #   flash logs <name> [n]     switch|web|sidekiq|webpack|runner|rails|audit
 #   flash sh '<cmd>'          shell on the box (root)
 #   flash url                 the box's public URL
@@ -244,7 +243,6 @@ case ${1:-} in
           names=$(for a in "$@"; do [[ $a == frontend/* || $a == javascript/* ]] && echo "$a" || echo "frontend/$a"; done | paste -sd, -)
           api POST "/warm?names=$(enc "$names")" ;;
   rails)  code=${2:?ruby code or -}; [ "$code" = - ] && code=$(cat); api POST /rails --data-binary "$code" ;;
-  curl)   api GET "/curl?path=$(enc "${2:-/}")${3:+&method=$3}" ;;
   logs)   api GET "/logs?name=${2:?name}&n=${3:-80}" ;;
   sh)     api POST /sh --data-binary "${2:?command}" ;;
   console)
@@ -265,5 +263,5 @@ case ${1:-} in
       revoke) valid_name "${3:?name}"; remote "f=/opt/flash/secrets/tokens; awk -v n='${3}' '\$2==n{x=1}END{exit !x}' \$f || { echo 'no such token'; exit 1; }; awk -v n='${3}' '\$2!=n' \$f > \$f.new && cat \$f.new > \$f && rm \$f.new; echo revoked ${3}" ;;
       *)      die "usage: flash token create <name> | list | revoke <name>" ;;
     esac ;;
-  *)      sed -n '2,28p' "$0"; exit 1 ;;
+  *)      sed -n '2,26p' "$0"; exit 1 ;;
 esac

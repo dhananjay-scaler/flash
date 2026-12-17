@@ -37,7 +37,7 @@ There are no open ports. The control API listens on `127.0.0.1:7711` and is reac
 port-forward, so IAM decides who can connect. Every call also needs:
 
 - **A flash token.** The box stores only its SHA-256 hash, plus a name, an expiry (max 90 days) and scopes:
-  `deploy` (sync/use/status/logs/curl), `rails`, and `sh` (root shell, admin only).
+  `deploy` (sync/use/status/logs/warm), `rails`, and `sh` (root shell, admin only).
 - **An AWS identity proof.** The CLI sends a presigned STS `GetCallerIdentity` URL built from your own credentials.
   The box asks STS who signed it, and the answer must match the ARN the token is bound to. A leaked token is
   useless without that identity's live AWS credentials.
@@ -67,7 +67,7 @@ FLASH_STAGING=12 bin/flash-admin undo      # restore the deployed tree, remove e
 ## Commands
 
 ```
-flash sync [label] | use <branch|sha> | status | warm <app>... | rails '<ruby>' | console | curl <path> [method]
+flash sync [label] | use <branch|sha> | status | warm <app>... | rails '<ruby>' | console
       logs switch|web|sidekiq|webpack|runner|rails|audit [n] | sh '<cmd>' | url
       login | logout | whoami | token create|list|revoke
 ```
