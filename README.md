@@ -61,6 +61,7 @@ Needs AWS access to the staging account (`AWS_PROFILE=mit-staging`, us-west-2) a
 ```
 FLASH_STAGING=12 bin/flash-admin install   # kit to /opt/flash, admin token bound to your ARN, services set up
 FLASH_STAGING=12 bin/flash use master      # first push seeds the box
+FLASH_STAGING=12 bin/flash-admin update    # ship kit changes; restarts only the services whose files changed
 FLASH_STAGING=12 bin/flash-admin undo      # restore the deployed tree, remove everything flash added
 ```
 
@@ -84,8 +85,11 @@ box/flash_builder.js          on-demand webpack builder (webpack.flash.js wraps 
 box/flash_railtie.rb, ...     flash mode for Puma, Sidekiq, runner and console
 box/setup.sh, undo.sh         one-time install and full rollback
 test/check.sh                 offline self-test (RUBY=/usr/bin/ruby test/check.sh), incl. test/rails_hook_test.rb
+test/e2e.sh                   live check from the public URL: edit a view + JS, sync, time until both are visible
 ```
 
 ## Status
 
-Proof of concept, prototyped on scaler-staging-12. Expect rough edges.
+Proof of concept, running on scaler-staging-3. On that box (c6a.large, 4 GB) the e2e test shows a Rails view change
+public 1.6-2.9s after `flash sync` and a frontend change 1.9-4.6s after; the home page renders in ~330ms on the server.
+Expect rough edges.
