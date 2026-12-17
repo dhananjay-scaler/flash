@@ -92,7 +92,14 @@ module Flash
       app.config.public_file_server.enabled = true
       app.config.public_file_server.headers = { 'Cache-Control' => 'no-cache' }
       cdn = app.config.action_controller.asset_host || app.config.asset_host
-      app.config.action_controller.asset_host = proc { |source| source.start_with?('/packs-flash/') ? nil : cdn }
+      app.config.action_controller.asset_host = proc { |source| source.start_with?('/packs-flash/', '/flash-assets/') ? nil : cdn }
+
+      # Sprockets (app/assets): compile live from the code the box runs. nginx serves /assets from disk, where only the
+      # deploy's manifest exists, so use /flash-assets (not under the nginx /assets prefix); its (empty) manifest makes the helpers use live digests.
+      app.config.assets.compile = true
+      app.config.assets.prefix = '/flash-assets'
+      app.config.assets.debug = false
+      app.config.assets.digest = true
     end
 
     # Inside ShowExceptions/DebugExceptions so a "still building" signal never becomes a 500 page.

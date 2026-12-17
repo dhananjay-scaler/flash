@@ -13,6 +13,7 @@ LOG=$(mktemp -d); cd "$CO" || exit 1
 CTRL=app/controllers/flash_probe_controller.rb MODEL=app/models/flash_probe.rb ROUTES=config/routes/scaler.rb
 LOCALE=config/locales/flash_probe.en.yml INIT=config/initializers/flash_probe.rb
 CSS=frontend/src/apps/base/index.scss SHARED=frontend/src/common/lib/caseUtil.js
+SPROCKETS_CSS=app/assets/stylesheets/master/products/academy_v2.scss SPROCKETS_JS=app/assets/javascripts/shared/turnstile.js
 JS=frontend/src/apps/scaler_landing/pages/index_page/index.js WEBPACK=config/webpack/index.js
 
 get() { curl -s -K "$AUTH" "$URL$1"; }
@@ -28,7 +29,7 @@ report() { if [ "$2" = 0 ]; then pass=$((pass + 1)); echo "PASS $1 ($3)"; else f
 mark() { printf 'module FlashProbe\n  MARK = "%s"\nend\n' "$1" > "$MODEL"; }
 pack_has() { # every packs-flash js/css the page links, grep all of them
   local page body u; page=$(get "$1")
-  for u in $(grep -oE '(src|href)="/packs-flash/[^"]+\.(js|css)"' <<<"$page" | sed -E 's/^(src|href)="//;s/"$//' | sort -u); do
+  for u in $(grep -oE '(src|href)="/(packs-flash|flash-assets)/[^"]+\.(js|css)"' <<<"$page" | sed -E 's/^(src|href)="//;s/"$//' | sort -u); do
     body=$(get "$u"); grep -q -- "$2" <<<"$body" && return 0
   done; return 1
 }
@@ -71,6 +72,11 @@ s_css() {
   local m="fp-css-$RANDOM" t; printf '\n.%s { color: #123456; }\n' "$m" >> "$CSS"
   t=$(now); sync css; for _ in $(seq 1 40); do pack_has / "$m" && break; sleep 0.5; done; pack_has / "$m"
   report "scss change in frontend/base" $? "$(since "$t")"; git checkout -q -- "$CSS"
+}
+s_sprockets() { # app/assets (Sprockets): a stylesheet and a script on /academy/
+  local m="fp-spr-$RANDOM" t c; printf '\n.%s { color: #654321; }\n' "$m" >> "$SPROCKETS_CSS"; printf '\n// %s\nwindow.%s = 1;\n' "$m" "${m//-/_}" >> "$SPROCKETS_JS"
+  t=$(now); sync sprockets; c=1; for _ in $(seq 1 60); do pack_has /academy/ "$m" && pack_has /academy/ "${m//-/_}" && { c=0; break; }; sleep 0.5; done
+  report "sprockets stylesheet + script change (app/assets)" $c "$(since "$t")"; git checkout -q -- "$SPROCKETS_CSS" "$SPROCKETS_JS"
 }
 s_shared_js() {
   local m="fp-shared-$RANDOM" t; printf '\nconsole.log("%s");\n' "$m" >> "$SHARED"
@@ -122,7 +128,7 @@ s_delete() {
   local t; t=$(now); sync delete; wait_code /flash-probe 404 60; report "delete the probe files (route gone)" $? "$(since "$t")"
 }
 
-all="new_files edit_model locale ruby_error route_edit css shared_js js_error rapid reload_storm webpack_config initializer gemfile delete"
+all="new_files edit_model locale ruby_error route_edit css sprockets shared_js js_error rapid reload_storm webpack_config initializer gemfile delete"
 for s in ${*:-$all}; do "s_$s"; done
 echo "---- $pass passed, $fail failed"
 [ "$fail" = 0 ]
