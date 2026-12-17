@@ -1,4 +1,6 @@
 # Staging-only flash mode: reload code when switch.sh touches STAMP, instead of restarting Puma/Sidekiq.
+require 'socket'
+require 'json'
 module Flash
   STAMP = '/opt/flash/reload.stamp'.freeze
   CHANGED = '/opt/flash/run/changed.files'.freeze # repo-relative paths from switch.sh; empty = everything
@@ -73,14 +75,97 @@ module Flash
       app.config.action_controller.asset_host = proc { |source| source.start_with?('/packs-flash/') ? nil : cdn }
     end
 
+    # Inside ShowExceptions/DebugExceptions so a "still building" signal never becomes a 500 page.
+    initializer 'flash.build_gate' do |app|
+      app.config.middleware.insert_after ActionDispatch::DebugExceptions, Flash::BuildGate
+    end
+
     config.after_initialize do
       Webpacker::Manifest.prepend(LiveManifest) if defined?(Webpacker::Manifest)
     end
   end
 
-  # Overlays public/packs-flash/manifest.json (changed apps) on the deployed CDN manifest; re-reads only when either file changes.
+  # Not StandardError on purpose: the app's pack helpers `rescue` everything and would render a page without its JS.
+  class Building < Exception; end # rubocop:disable Lint/InheritException
+  class BuildFailed < Exception; end # rubocop:disable Lint/InheritException
+
+  # Asks the on-demand builder (flash_builder.js) to build an entry and waits briefly for it.
+  module Builder
+    SOCK = '/opt/flash/run/builder.sock'.freeze
+    WAIT = Float(ENV.fetch('FLASH_BUILD_WAIT', '20')) # CloudFront/ALB cut requests at ~30-60s: answer before that
+
+    def self.ask(line, wait)
+      s = UNIXSocket.new(SOCK)
+      s.write("#{line}\n")
+      IO.select([s], nil, nil, wait) ? s.gets.to_s.strip : :timeout
+    rescue Errno::ENOENT, Errno::ECONNREFUSED
+      :down
+    ensure
+      s&.close
+    end
+
+    # :cdn when this box has no frontend source (fresh EB deploy: the CDN matches the code exactly).
+    def self.ensure!(name)
+      return :cdn unless File.directory?("#{APP}frontend/src/apps")
+
+      r = ask("ensure #{name}", WAIT)
+      return :cdn if r.is_a?(String) && r.start_with?('unknown') # not a frontend entry this branch builds
+      raise Building, name unless r.is_a?(String) && r.start_with?('ok') # slow, starting, or restarting: page refreshes
+
+      errors = r.split[2].to_i # "ok <ms> <errors>": surfaced as X-Flash-Build-Errors for agents and curl
+      Thread.current[:flash_build_errors] = errors if errors.positive?
+      :built
+    end
+
+    def self.first_error
+      JSON.parse(ask('status', 2).to_s)['last']['errors'].first.to_s
+    rescue StandardError
+      ''
+    end
+  end
+
+  # Turns Building into a self-refreshing page and BuildFailed into the webpack error, instead of a broken page.
+  class BuildGate
+    def initialize(app)
+      @app = app
+    end
+
+    def call(env)
+      Thread.current[:flash_build_errors] = nil
+      status, headers, body = @app.call(env)
+      errors = Thread.current[:flash_build_errors]
+      headers['X-Flash-Build-Errors'] = errors.to_s if errors
+      [status, headers, body]
+    rescue Building => e
+      page(503, "Building #{e.message} on this flash box…", 'This page refreshes by itself when the build is ready.',
+           'Refresh' => '3', 'Retry-After' => '3')
+    rescue BuildFailed => e
+      page(500, "Frontend build failed for #{e.message.lines.first}", e.message.lines.drop(1).join)
+    end
+
+    private
+
+    def page(status, title, detail, headers = {})
+      esc = ->(t) { ERB::Util.html_escape(t) }
+      body = "<!doctype html><title>#{esc[title]}</title><body style=\"font:15px system-ui;margin:3em\">" \
+             "<h2>#{esc[title]}</h2><pre style=\"white-space:pre-wrap\">#{esc[detail]}</pre></body>"
+      [status, { 'Content-Type' => 'text/html; charset=utf-8', 'Cache-Control' => 'no-store', 'X-Flash' => 'build' }.merge(headers), [body]]
+    end
+  end
+
+  # Frontend entries come from public/packs-flash (built on this box on demand), never from the deployed CDN build,
+  # so pages run the code the box is on. Other manifest keys (images, etc.) still come from the deploy.
   module LiveManifest
     LIVE = '/var/app/current/public/packs-flash/manifest.json'.freeze
+
+    def lookup_pack_with_chunks!(name, pack_type = {})
+      return super unless name.to_s.start_with?('frontend/', 'javascript/') && Builder.ensure!(name.to_s) == :built
+
+      # Only the box-built manifest: never let a concurrently evicted entry fall back to the deployed CDN copy.
+      data
+      type = { javascript: 'js', stylesheet: 'css' }.fetch(pack_type[:type], pack_type[:type].to_s)
+      (@live_entrypoints || {}).dig(name.to_s, type) || raise(BuildFailed, "#{name}\n#{Builder.first_error}")
+    end
 
     def data
       key = [config.public_manifest_path, LIVE].map { |f| File.mtime(f).to_f rescue 0 }
@@ -93,9 +178,10 @@ module Flash
     private
 
     def merge_live(base)
-      return base unless File.exist?(LIVE)
+      return base unless File.exist?(LIVE) && File.directory?("#{APP}frontend/src/apps") # leftovers after an EB deploy
 
       live = JSON.parse(File.read(LIVE))
+      @live_entrypoints = live['entrypoints'] || {}
       base.merge(live).merge('entrypoints' => (base['entrypoints'] || {}).merge(live['entrypoints'] || {}))
     rescue JSON::ParserError
       base # webpack mid-write; next lookup retries
