@@ -21,11 +21,18 @@ has() { local b; b=$(get "$1"); grep -q -- "$2" <<<"$b"; } # no pipe: grep -q + 
 status() { curl -s -K "$AUTH" -o /dev/null -w '%{http_code}' "$URL$1"; }
 now() { python3 -c 'import time;print(time.time())'; }
 since() { python3 -c "import sys;print('%.1fs' % ($(now) - $1))"; }
-sync() { "$F" sync "stress-$1" > "$LOG/sync-$1" 2>&1 || { echo "    sync failed:"; tail -5 "$LOG/sync-$1"; return 1; }; }
+LIVE=- # box's own "live" time for the last sync; the public-URL time adds this laptop's network
+sync() {
+  "$F" sync "stress-$1" > "$LOG/sync-$1" 2>&1 || { echo "    sync failed:"; tail -5 "$LOG/sync-$1"; return 1; }
+  LIVE=$(sed -nE 's/^\[ *([0-9.]+s)\] live$/\1/p' "$LOG/sync-$1" | tail -1)
+}
 wait_for() { local path=$1 pat=$2 secs=${3:-30}; for _ in $(seq 1 $((secs * 2))); do has "$path" "$pat" && return 0; sleep 0.5; done; return 1; }
 wait_code() { local path=$1 want=$2 secs=${3:-30}; for _ in $(seq 1 $((secs * 2))); do [ "$(status "$path")" = "$want" ] && return 0; sleep 0.5; done; return 1; }
 pass=0; fail=0
-report() { if [ "$2" = 0 ]; then pass=$((pass + 1)); echo "PASS $1 ($3)"; else fail=$((fail + 1)); echo "FAIL $1 ($3)"; fi; }
+report() {
+  local v=PASS; if [ "$2" = 0 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); v=FAIL; fi
+  echo "$v $1 ($3; box live ${LIVE:--})"; LIVE=-
+}
 mark() { printf 'module FlashProbe\n  MARK = "%s"\nend\n' "$1" > "$MODEL"; }
 pack_has() { # every packs-flash js/css the page links, grep all of them
   local page body u; page=$(get "$1")
