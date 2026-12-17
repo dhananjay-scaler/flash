@@ -35,6 +35,13 @@ if (process.argv[2] === '--selftest') {
   assert.deepStrictEqual(keepRecent(page), page, 'a 7-entry page of 3 apps stays whole');
   assert.deepStrictEqual(keepRecent(['frontend/e/1', 'frontend/d/1', 'frontend/c/1', 'frontend/b/1', 'frontend/a/1', 'frontend/e/2']),
     ['frontend/e/1', 'frontend/d/1', 'frontend/c/1', 'frontend/b/1', 'frontend/e/2'], 'fifth app evicted, kept app gains entries');
+  const grp = (name, initial, parents = []) => ({ name, isInitial: () => initial, parentsIterable: parents });
+  const a = grp('frontend/a/index', true); const b = grp('frontend/b/index', true);
+  const lazy = grp(null, false, [a, b]);
+  const mod = (...groups) => ({ module: { chunksIterable: [{ groupsIterable: groups }] } });
+  assert.deepStrictEqual(errorOwners(mod(lazy)).sort(), ['frontend/a/index', 'frontend/b/index'], 'async chunk errors belong to every parent entry');
+  assert.deepStrictEqual(errorOwners(mod(a)), ['frontend/a/index']);
+  assert.strictEqual(errorOwners({}), null, 'module-less errors count for every page');
   console.log('builder selftest ok');
   process.exit(0);
 }
@@ -44,11 +51,29 @@ const wanted = new Set([...ALWAYS, ...recent]);
 
 let building = true;
 let started = Date.now();
-let last = { at: 0, startedAt: 0, ms: 0, errors: [], entries: [] };
+let last = { at: 0, startedAt: 0, ms: 0, errors: [], owners: [], entries: [] };
 let waiters = [];
 // Entries dropped from the build stop being watched, so webpack's module cache can't see edits made meanwhile.
 const dropped = new Set();
 let purge = false;
+
+// Entrypoints whose build includes the failing module (walking up from async chunks); null = counts for every page.
+function errorOwners(err) {
+  const m = err.module;
+  if (!m || !m.chunksIterable) return null;
+  const names = new Set();
+  const seen = new Set();
+  const walk = (g) => {
+    if (seen.has(g)) return;
+    seen.add(g);
+    if (g.isInitial() && g.name) names.add(g.name);
+    for (const p of g.parentsIterable) walk(p);
+  };
+  for (const c of m.chunksIterable) for (const g of c.groupsIterable) walk(g);
+  return names.size ? [...names] : null;
+}
+// Errors that affect any of these entries: a page shouldn't report another app's broken build.
+const errorsFor = (names) => last.errors.filter((e, i) => !names.length || !last.owners[i] || last.owners[i].some((o) => names.includes(o)));
 
 function flush() {
   const still = [];
@@ -92,6 +117,7 @@ const { config, knownEntries } = require('./webpack.flash.js')(wanted, (compiler
     last = {
       at: Date.now(), startedAt: started, ms: Date.now() - started,
       errors: j.errors.map((e) => String(e).split('\n').slice(0, 8).join('\n')),
+      owners: stats.compilation.errors.length === j.errors.length ? stats.compilation.errors.map(errorOwners) : j.errors.map(() => null),
       entries: Object.keys(j.entrypoints || {}),
     };
     building = false;
@@ -130,7 +156,7 @@ function ensure(names, reply) {
   const w = {
     // Ready once a build that started after an add has finished (or, if nothing was added, once idle).
     ready: () => !building && last.at > 0 && (!add.length || last.startedAt >= askedAt),
-    done: () => reply(`ok ${last.ms} ${last.errors.length}`),
+    done: () => reply(`ok ${last.ms} ${errorsFor(names).length}`),
   };
   if (w.ready()) w.done(); else waiters.push(w);
 }
