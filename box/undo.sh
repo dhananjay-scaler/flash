@@ -10,6 +10,7 @@ if [ -d /var/app/current.pre-flash ]; then
   mv /var/app/current /var/app/current.flash-trash && mv /var/app/current.pre-flash /var/app/current && rm -rf /var/app/current.flash-trash
 fi
 swapoff /swapfile 2>/dev/null; rm -f /swapfile
-systemctl restart web sidekiq
+systemctl restart web
+systemctl try-restart sidekiq  # only if this slot runs it
 rm -rf /opt/flash
 echo "box undo done"

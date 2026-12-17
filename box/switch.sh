@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Usage (root, on the box): switch.sh <full-sha> [label] [apps,csv]
+# Usage (root, on the box): switch.sh <full-sha> [label]
 # The commit's objects were already pushed by the flash CLI (the box never talks to GitHub). Checks it out,
 # then reloads or restarts only what changed. Status: public/__flash/status.json and run/switch.log.
 set -euo pipefail
-REF=${1:?usage: switch.sh <full-sha> [label] [apps,csv]}
+REF=${1:?usage: switch.sh <full-sha> [label]}
 LABEL=${2:-$REF}
-export FLASH_APPS=${3:-}
 APP=/var/app/current L=/opt/flash
 # Same Ruby toolchain the EB services use (SSM shells lack it).
 export PATH=/opt/elasticbeanstalk/.rbenv/shims:/opt/elasticbeanstalk/.rbenv/bin:$PATH RBENV_ROOT=/opt/elasticbeanstalk/.rbenv RBENV_VERSION=2.5.9
@@ -71,9 +70,10 @@ if has '^db/migrate/'; then
 fi
 
 if [ "$restart" = yes ]; then
-  lap "boot-level change -> restarting web + sidekiq"
+  lap "boot-level change -> restarting web (+ sidekiq if it runs on this box)"
   systemctl stop flash-runner 2>/dev/null || true  # restarts lazily on next `flash rails`
-  systemctl restart web sidekiq
+  systemctl restart web
+  systemctl try-restart sidekiq  # some slots keep sidekiq off on purpose (shared staging DB): never start it
   code=000
   for _ in $(seq 1 240); do
     code=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /var/run/puma/my_app.sock http://localhost/health_check_v3 || true)
@@ -90,7 +90,8 @@ fi
 
 if has '^(frontend/|package\.json|yarn\.lock|config/webpack/|app/javascript/)'; then
   status building "$new"
-  FLASH_T0=$t0 bash "$L/frontend.sh" 2>&1 | tee -a "$LOG"
+  fe_restart=no; has '^(config/webpack/|frontend/config/|frontend/scripts/)' && fe_restart=yes
+  FLASH_FE_RESTART=$fe_restart bash "$L/frontend.sh" 2>&1 | tee -a "$LOG"
 fi
 lap "live"
 status live "$new"

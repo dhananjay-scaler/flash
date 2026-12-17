@@ -46,14 +46,15 @@ install -d /etc/systemd/system/web.service.d /etc/systemd/system/sidekiq.service
 printf '[Service]\nExecStart=\nExecStart=/bin/sh -c "%s/web_flash.sh"\n' $L > /etc/systemd/system/web.service.d/flash.conf
 printf '[Service]\nExecStart=\nExecStart=/bin/sh -c "%s/sidekiq_flash.sh"\n' $L > /etc/systemd/system/sidekiq.service.d/flash.conf
 unit() { # name user exec [restart]
-  printf '[Unit]\nDescription=flash %s\n[Service]\nUser=%s\nWorkingDirectory=/var/app/current\nEnvironmentFile=/opt/elasticbeanstalk/deployment/env\nExecStart=/bin/bash %s\nRestart=%s\nNice=5\n[Install]\nWantedBy=multi-user.target\n' \
+  printf '[Unit]\nDescription=flash %s\n[Service]\nUser=%s\nWorkingDirectory=/var/app/current\nEnvironmentFile=/opt/elasticbeanstalk/deployment/env\nExecStart=/bin/bash %s\nRestart=%s\nRestartSec=3\nNice=5\n[Install]\nWantedBy=multi-user.target\n' \
     "$1" "$2" "$3" "${4:-no}" > /etc/systemd/system/flash-$1.service
 }
 unit control root $L/control_flash.sh always
 unit runner webapp $L/runner_flash.sh no      # started on demand by control, exits when idle
-unit webpack webapp $L/webpack_flash.sh on-failure  # started by frontend.sh only when apps changed
+unit webpack webapp $L/webpack_flash.sh always  # on-demand builder; first started by the first push
 systemctl daemon-reload
 systemctl enable --now flash-control >/dev/null 2>&1
+systemctl enable flash-webpack >/dev/null 2>&1  # back after a reboot
 systemctl restart flash-control
 touch $L/reload.stamp; chown webapp:webapp $L/reload.stamp
 echo "setup done"

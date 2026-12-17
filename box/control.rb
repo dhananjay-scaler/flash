@@ -86,6 +86,25 @@ rescue Errno::ENOENT
   [nil, 'no tokens file']
 end
 
+# A normal EB deploy replaces the app dir (no .git): start a fresh store, and re-snapshot so undo restores that deploy.
+def ensure_repo
+  return if File.directory?("#{APP}/.git")
+
+  sh('bash', '-c', 'set -e; snap="$1.pre-flash"; if [ -z "$FLASH_LOCAL_TEST" ]; then rm -rf "$snap"; cp -al "$1" "$snap"; fi', '_', APP)
+  sh(*AS_APP, 'bash', '-c', 'set -e; cd "$1"; git init -q; git config gc.auto 0; ' \
+     'printf "/public/packs-flash/\\n/public/__flash/\\n" > .git/info/exclude', '_', APP)
+end
+
+def builder(line, wait)
+  s = UNIXSocket.new("#{L}/run/builder.sock")
+  s.write("#{line}\n")
+  IO.select([s], nil, nil, wait) ? s.gets.to_s : "timeout after #{wait}s\n"
+rescue Errno::ENOENT, Errno::ECONNREFUSED
+  "builder not running (starts with the first push that has frontend code)\n"
+ensure
+  s&.close
+end
+
 def runner(code)
   unless File.socket?("#{L}/run/runner.sock") && system('systemctl', 'is-active', '--quiet', 'flash-runner')
     system('systemctl', 'start', 'flash-runner')
@@ -122,16 +141,19 @@ server.mount_proc '/' do |req, res|
       st = File.read('/var/app/current/public/__flash/status.json') rescue '{}'
       svc, = sh('systemctl', 'is-active', 'web', 'sidekiq', 'flash-runner', 'flash-webpack')
       mem, = sh('free', '-m')
-      ["#{st}\nservices (web sidekiq runner webpack): #{svc.split.join(' ')}\n#{mem}", true]
+      ["#{st}\nservices (web sidekiq runner builder): #{svc.split.join(' ')}\nbuilder: #{builder('status', 2)}#{mem}", true]
     when %w[GET /have]
+      ensure_repo
       # commits whose full trees the box holds, newest first: the CLI sends only objects missing from one of them
       sh(*AS_APP, 'git', '-C', APP, 'for-each-ref', '--sort=-creatordate', '--count=50', '--format=%(objectname)', 'refs/flash/got/')
     when %w[GET /blobs]
+      ensure_repo
       # First push only: hash the deployed files into the box's git store so the CLI skips everything already here
       # (most of the 550 MB is images/jars the EB deploy already put on disk).
       sh(*AS_APP, 'bash', '-c', 'set -e; cd "$1"; export GIT_INDEX_FILE="$2"; rm -f "$2"; git add -A . >/dev/null 2>&1 || true; ' \
          'git ls-files -s | cut -d" " -f2 | sort -u | xz -1 -T0; rm -f "$2"', '_', APP, "#{L}/run/seed.index")
     when %w[POST /switch]
+      ensure_repo
       sha = q['commit'].to_s
       next (res.status = 400; res.body = "commit must be a full sha\n") unless sha =~ /\A\h{40}\z/
       pack = "#{L}/run/incoming.pack"
@@ -146,8 +168,12 @@ server.mount_proc '/' do |req, res|
         File.delete(pack)
         next (res.status = 500; res.body = "unpack failed\n#{out}") unless ok
       end
-      o, ok = sh(SWITCH, sha, q['label'].to_s.empty? ? sha : q['label'], q['apps'].to_s)
+      o, ok = sh(SWITCH, sha, q['label'].to_s.empty? ? sha : q['label'])
       [out + o, ok]
+    when %w[POST /warm]
+      # Prebuild entries (e.g. frontend/mba) so the first page view doesn't wait.
+      names = q['names'].to_s.split(',').select { |n| n =~ %r{\A(frontend|javascript)/[\w./-]+\z} }
+      names.empty? ? ["names=frontend/<app>[,...] required\n", false] : [builder("ensure #{names.join(' ')}", 600), true]
     when %w[POST /rails]
       [runner(req.body.to_s), true]
     when %w[GET /curl]
@@ -161,7 +187,7 @@ server.mount_proc '/' do |req, res|
     when %w[POST /sh]
       sh('bash', '-c', req.body.to_s)
     else
-      ["endpoints: GET /whoami /status /curl?path= /logs?name=&n=  GET /have /blobs  POST /switch?commit=&label=&apps= (body: git pack) /rails /sh\n", true]
+      ["endpoints: GET /whoami /status /curl?path= /logs?name=&n=  GET /have /blobs  POST /switch?commit=&label= (body: git pack) /warm?names= /rails /sh\n", true]
     end
   res.status = ok ? 200 : 500
   res.body = body
