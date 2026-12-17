@@ -42,13 +42,14 @@ trap restore EXIT
 s_new_files() { # new controller + model + route in a routes sub-file
   cat > "$CTRL" <<'RB'
 class FlashProbeController < ActionController::Base
+  protect_from_forgery with: :null_session
   def show
     init = defined?(FLASH_PROBE_INIT) ? FLASH_PROBE_INIT : 'none'
     render plain: "probe=#{FlashProbe::MARK} i18n=#{I18n.t('flash_probe.mark', default: 'none')} init=#{init}"
   end
 end
 RB
-  mark m1; { echo "get '/flash-probe' => 'flash_probe#show'"; cat "$ROUTES"; } > "$ROUTES.new" && mv "$ROUTES.new" "$ROUTES"
+  mark m1; { echo "get '/flash-probe' => 'flash_probe#show'"; echo "post '/flash-probe' => 'flash_probe#show'"; cat "$ROUTES"; } > "$ROUTES.new" && mv "$ROUTES.new" "$ROUTES"
   local t; t=$(now); sync new; wait_for /flash-probe 'probe=m1'; report "new files + route in config/routes/scaler.rb" $? "$(since "$t")"
 }
 s_edit_model() { local t; mark m2; t=$(now); sync model; wait_for /flash-probe 'probe=m2'; report "edit a model constant" $? "$(since "$t")"; }
@@ -102,12 +103,16 @@ s_rapid() { # 5 syncs back to back while pages are being hit
 }
 s_reload_storm() { # many code reloads while 4 clients hit pages: the autoload race that broke every request once
   local codes="$LOG/storm-codes" i t c; : > "$codes"; rm -f "$LOG/storm-stop"
-  for i in 1 2 3 4; do ( while [ ! -f "$LOG/storm-stop" ]; do status / >> "$codes"; echo >> "$codes"; done ) & done
+  hit() { # method path: one line per response; a 5xx keeps its headers and body for diagnosis
+    local f; f=$(mktemp "$LOG/resp.XXXX"); local c; c=$(curl -s -K "$AUTH" -X "$1" ${3:+-d "$3"} -D "$f.h" -o "$f.b" -w '%{http_code}' "$URL$2")
+    echo "$c $1 $2 $(grep -i '^x-cache' "$f.h" | tr -d '\r')" >> "$codes"; case $c in 5*) cat "$f.h" "$f.b" > "$LOG/5xx-$(date +%s%N)";; esac; rm -f "$f" "$f.h" "$f.b"; }
+  for i in 1 2; do ( while [ ! -f "$LOG/storm-stop" ]; do hit GET /; done ) & done
+  for i in 1 2; do ( while [ ! -f "$LOG/storm-stop" ]; do hit POST /flash-probe x=1; done ) & done
   t=$(now); for i in $(seq 1 15); do mark "s$i"; sync "storm$i" || break; done
   wait_for /flash-probe 'probe=s15' 30; c=$?; touch "$LOG/storm-stop"; wait 2>/dev/null
-  local n n5; n=$(grep -c . "$codes"); n5=$(grep -c '^5' "$codes"); [ "$n5" = 0 ] || c=1
+  local n n5; n=$(grep -c . "$codes"); n5=$(grep -c '^5' "$codes"); [ "$n5" = 0 ] || { c=1; grep '^5' "$codes" | sort | uniq -c | sed 's/^/    /'; for f in "$LOG"/5xx-*; do [ -f "$f" ] && head -c 400 "$f" | sed 's/^/    | /'; done; }
   [ "$(status /)" = 200 ] || c=1
-  report "reload storm: 15 reloads under 4 clients ($n requests, $n5 5xx), box healthy after" $c "$(since "$t")"
+  report "reload storm: 15 reloads under 2 GET + 2 POST clients ($n requests, $n5 5xx), box healthy after" $c "$(since "$t")"
 }
 s_webpack_config() {
   printf '\n// flash stress %s\n' "$RANDOM" >> "$WEBPACK"

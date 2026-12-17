@@ -110,6 +110,7 @@ module Flash
     # Outermost, so it also sees errors from middleware that runs outside the executor (Raven, OpenTelemetry).
     initializer 'flash.autoload_heal', after: :load_config_initializers, before: :build_middleware_stack do |app|
       app.config.middleware.insert_before 0, Flash::AutoloadHeal
+      app.config.middleware.insert_after Flash::AutoloadHeal, Flash::ReloadGate
       app.config.middleware.insert_after ActionDispatch::Reloader, Flash::AutoloadRetry
     end
 
@@ -188,6 +189,61 @@ module Flash
       Rails.logger.warn("flash: healing autoload state after: #{e.message[0, 200]}")
       ActiveSupport::Dependencies.interlock.unloading { ActiveSupport::Dependencies.clear }
       %w[GET HEAD].include?(env['REQUEST_METHOD']) ? @app.call(env) : [503, { 'Retry-After' => '1' }, ["retry\n"]]
+    end
+  end
+
+  # Reload only while no request runs, so no request (of any method) can trip over constants being unloaded.
+  # Requests hold the read lock; the first one that sees a new switch stamp takes the write lock (waiting for the
+  # running ones), reloads if a watcher cares about the change, and lets everyone continue on the new code.
+  class ReloadGate
+    def initialize(app)
+      require 'concurrent' # ships with Rails; required here so the offline test loads this file without it
+      @app = app
+      @lock = Concurrent::ReentrantReadWriteLock.new
+      @seen = stamp
+    end
+
+    def call(env)
+      # Only the gate reloads in Puma: Rails' own per-request check would reload under a mere read lock.
+      @rails_check_off ||= (Rails.application.reloader.check = -> { false }; true)
+      reload_if_switched
+      @lock.with_read_lock { @app.call(env) }
+    end
+
+    private
+
+    def reload_if_switched
+      return if stamp == @seen
+
+      @lock.with_write_lock do
+        now = stamp
+        next if now == @seen
+
+        reload_and_rewarm if Rails.application.reloaders.map(&:updated?).any?
+        @seen = now
+      end
+    end
+
+    # Load again, by full name and before any request resumes, what was loaded before the reload. A request's own
+    # lookup can start from a stale parent module (namespaces spread over app/modules, app/services, ... or nested in
+    # a gem's module) and fail with "expected ... to define it"; a full-name lookup always starts fresh.
+    def reload_and_rewarm
+      names = ActiveSupport::Dependencies.autoloaded_constants.dup
+      Rails.application.reloader.reload!
+      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      failed = names.count do |n|
+        n.constantize && false
+      rescue ScriptError, StandardError
+        true
+      end
+      Rails.logger.info(format('flash: reloaded; re-loaded %d constants in %.1fs (%d failed)', names.size,
+                               Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, failed))
+    end
+
+    def stamp
+      File.mtime(STAMP).to_f
+    rescue Errno::ENOENT
+      0
     end
   end
 
