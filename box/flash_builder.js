@@ -188,11 +188,16 @@ function ensure(names, reply) {
   const w = { after: Math.max(want(names) ? askedAt : 0, changedAt) };
   w.ready = () => {
     if (!(last.at > 0) || last.startedAt < w.after) return false;
-    if (names.every((n) => last.entries.includes(n) || wanted.has(n))) return true;
-    // Other pages pushed this app out of the LRU before it was built: put it back and wait for that build.
-    want(names);
-    w.after = Date.now();
-    return false;
+    if (names.every((n) => last.entries.includes(n))) return true;
+    if (names.some((n) => !wanted.has(n))) {
+      // Other pages pushed this app out of the LRU before it was built: put it back and wait for that build.
+      want(names);
+      w.after = Date.now();
+      return false;
+    }
+    // Wanted but not in the last build (another page just re-added it): wait for the build already coming. Idle and
+    // still missing means the entry itself is broken: answer, so the page shows the error.
+    return !building;
   };
   w.done = () => reply(`ok ${last.ms} ${errorsFor(names).length}`);
   if (w.ready()) w.done(); else waiters.push(w);
