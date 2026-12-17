@@ -91,6 +91,8 @@ box/flash_railtie.rb, ...     flash mode for Puma, Sidekiq, runner and console
 box/setup.sh, undo.sh         one-time install and full rollback
 test/check.sh                 offline self-test (RUBY=/usr/bin/ruby test/check.sh), incl. test/rails_hook_test.rb
 test/e2e.sh                   live check from the public URL: edit a view + JS, sync, time until both are visible
+test/stress.sh                14 kinds of MIT changes (routes, locales, errors, scss, shared JS, initializer, Gemfile,
+                              rapid syncs, a reload storm under load) checked from the public URL
 ```
 
 ## Status

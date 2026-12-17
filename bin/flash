@@ -171,15 +171,17 @@ tunnel() { # opens the SSM port-forward once; later calls reuse it until it idle
 }
 
 api() { # method path [curl args...]
-  local m=$1 p=$2 t id body code; shift 2
+  local m=$1 p=$2 t id body code hdr; shift 2
   t=$(token)
   id=$(proof)
   tunnel
   # A bodiless POST without Content-Length makes WEBrick wait for a body that never comes.
   [ "$m" = POST ] && [ $# -eq 0 ] && set -- --data-binary ''
   body=$(mktemp)
-  code=$(curl -sS -X "$m" -H "X-Flash-Token: $t" -H "X-Flash-Identity: $id" -o "$body" -w '%{http_code}' "$@" "http://127.0.0.1:$PORT$p") || true
-  cat "$body"; rm -f "$body"
+  # Headers from a 0600 file, not argv: the token would otherwise show in `ps` to every local user.
+  hdr=$(umask 077; mktemp); printf 'X-Flash-Token: %s\nX-Flash-Identity: %s\n' "$t" "$id" > "$hdr"
+  code=$(curl -sS -X "$m" -H @"$hdr" -o "$body" -w '%{http_code}' "$@" "http://127.0.0.1:$PORT$p") || true
+  rm -f "$hdr"; cat "$body"; rm -f "$body"
   [ "$code" = 401 ] && die "rejected by $ENV_NAME: token unknown/expired/revoked, not allowed for this command, or bound to another AWS identity (see: flash logs audit as admin). Run 'flash login'."
   [ "$code" = 200 ]
 }
