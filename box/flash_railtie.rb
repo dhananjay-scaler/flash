@@ -82,6 +82,10 @@ module Flash
       app.config.reload_classes_only_on_change = true
       app.config.file_watcher = Trigger
       app.config.action_view.cache_template_loading = true
+      # MIT's routes.rb instance_evals config/routes/**; Rails only watches routes.rb. Firing the reloader re-runs routes.
+      sub_routes = Trigger.new([], "#{APP}config/routes" => ['rb']) {}
+      app.reloaders << sub_routes
+      app.reloader.to_run { sub_routes.execute_if_updated }
       app.executor.to_run { Flash::ViewCache.check }
 
       # Flash frontend: /packs-flash/* is built on this box, so serve it here (nginx proxies everything) and keep it relative.
