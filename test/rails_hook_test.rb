@@ -115,4 +115,16 @@ check[st == 503, 'builder down/restarting: 503 refresh page, never the wrong JS'
 Flash.send(:remove_const, :APP); Flash.const_set(:APP, "#{dir}/eb-deployed/")
 check[m.call.lookup_pack_with_chunks!('frontend/mba', type: :javascript) == ['https://cdn/mba-OLD.js'], 'no frontend source (fresh EB deploy): CDN, which matches that deploy']
 
+draws = 0
+routes = Class.new { attr_accessor :changed; define_method(:updated?) { changed }; define_method(:execute) { draws += 1 } }.new
+routes.singleton_class.prepend(Flash::RoutesWhenChanged)
+routes.execute
+check[draws == 1, 'routes: first draw always runs']
+routes.execute
+check[draws == 1, 'routes: no routes change, no redraw (was ~1s per Ruby edit)']
+routes.changed = true; routes.execute
+check[draws == 2, 'routes: routes.rb changed, redraw']
+routes.changed = false; Flash::RoutesWhenChanged.dirty = true; routes.execute; routes.execute
+check[draws == 3, 'routes: sub-file changed, redraw once']
+
 exit(fail_count.zero? ? 0 : 1)

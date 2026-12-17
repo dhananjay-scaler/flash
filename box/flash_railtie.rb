@@ -73,6 +73,22 @@ module Flash
     end
   end
 
+  # Rails 5.2 redraws every route on every reload in case routes hold autoloaded constants (mount Foo,
+  # constraints: Bar.new); MIT's only mount gem classes, and the redraw was ~1s of each Ruby edit.
+  module RoutesWhenChanged
+    class << self
+      attr_accessor :dirty
+    end
+
+    def execute
+      return unless !@flash_drawn || updated? || RoutesWhenChanged.dirty
+
+      RoutesWhenChanged.dirty = false
+      @flash_drawn = true
+      super
+    end
+  end
+
   module SerialAssets
     LOCK = Monitor.new # reentrant: an asset's lookup recurses into its dependencies
 
@@ -92,9 +108,10 @@ module Flash
       app.config.file_watcher = Trigger
       app.config.action_view.cache_template_loading = true
       # MIT's routes.rb instance_evals config/routes/**; Rails only watches routes.rb. Firing the reloader re-runs routes.
-      sub_routes = Trigger.new([], "#{APP}config/routes" => ['rb']) {}
+      sub_routes = Trigger.new([], "#{APP}config/routes" => ['rb']) { RoutesWhenChanged.dirty = true }
       app.reloaders << sub_routes
       app.reloader.to_run { sub_routes.execute_if_updated }
+      app.routes_reloader.singleton_class.prepend(RoutesWhenChanged)
       app.executor.to_run { Flash::ViewCache.check }
 
       # Flash frontend: /packs-flash/* is built on this box, so serve it here (nginx proxies everything) and keep it relative.
@@ -232,7 +249,10 @@ module Flash
         now = stamp
         next if now == @seen
 
-        reload_and_rewarm if Rails.application.reloaders.map(&:updated?).any?
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        updated = Rails.application.reloaders.map(&:updated?).any?
+        Rails.logger.info(format('flash: change check %.1fs', Process.clock_gettime(Process::CLOCK_MONOTONIC) - t))
+        reload_and_rewarm if updated
         @seen = now
       end
     end
@@ -242,6 +262,7 @@ module Flash
     # a gem's module) and fail with "expected ... to define it"; a full-name lookup always starts fresh.
     def reload_and_rewarm
       names = ActiveSupport::Dependencies.autoloaded_constants.dup
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       Rails.application.reloader.reload!
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       failed = names.reject do |n|
@@ -250,8 +271,8 @@ module Flash
         Rails.logger.info("flash: re-load #{n} failed: #{e.class}: #{e.message.lines.first&.strip}")
         false
       end
-      Rails.logger.info(format('flash: reloaded; re-loaded %d constants in %.1fs (%d failed)', names.size,
-                               Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, failed.size))
+      Rails.logger.info(format('flash: reloaded in %.1fs; re-loaded %d constants in %.1fs (%d failed)', t - t0,
+                               names.size, Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, failed.size))
     end
 
     def stamp
