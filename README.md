@@ -19,8 +19,14 @@ flash rails 'User.count'  # Ruby in the pre-booted app         ~0.6–1.3 s
 - **Rails reloads in place.** A railtie switches staging to the classic autoloader with reloading
   (`cache_classes=false`, `eager_load=false`). A switch touches a stamp, and only the changed files are reloaded.
   Puma and Sidekiq boot lazily (~20 s instead of ~104 s), so a restart only happens when Gemfile or boot config change.
-- **Frontend builds only what you changed.** Apps that differ from master build with `webpack --watch` into
-  `/packs-flash`. Rails merges that manifest over the CDN one, so every other pack still comes from the CDN.
+- **Frontend builds on demand, from the code the box is on.** When a page asks for an app's JS, Rails asks a
+  long-running webpack watcher on the box to build that entry (about 1–2 s, shared code and node_modules compile
+  once) and serves it from `/packs-flash`. Apps nobody opens are never built. On a switch, webpack recompiles only
+  the files git changed, and the apps in use are rebuilt before the push returns. The last few apps stay live
+  (LRU, `FLASH_BUILDER_APPS`, default 4) and the builder restarts itself fresh above `FLASH_BUILDER_MAX_MB`.
+  A page never runs stale JS: if a build is not ready within ~20 s it gets a self-refreshing "building" page,
+  build errors are reported in `X-Flash-Build-Errors`, and `flash warm <app>` prebuilds ahead of time.
+  The deployed CDN packs are used only right after a normal EB deploy, when they match the code exactly.
 - **Migrations are listed, never run** (the staging DB is shared).
 - **Flash mode lives outside the repo** (a wrapper `config.ru`, Puma config and systemd drop-ins), so any branch,
   master included, runs in it unchanged.
@@ -61,7 +67,7 @@ FLASH_STAGING=12 bin/flash-admin undo      # restore the deployed tree, remove e
 ## Commands
 
 ```
-flash sync [label] | use <branch|sha> | status | rails '<ruby>' | console | curl <path> [method]
+flash sync [label] | use <branch|sha> | status | warm <app>... | rails '<ruby>' | console | curl <path> [method]
       logs switch|web|sidekiq|webpack|runner|rails|audit [n] | sh '<cmd>' | url
       login | logout | whoami | token create|list|revoke
 ```
@@ -73,10 +79,11 @@ Pick the box with `FLASH_STAGING=<n>` (default 12).
 ```
 bin/flash, bin/flash-admin    CLI (your machine or agent)
 box/control.rb                control API: auth, audit, receives packs
-box/switch.sh, frontend.sh    check out a commit, reload or restart, build changed apps
+box/switch.sh, frontend.sh    check out a commit, reload or restart, keep frontend deps current
+box/flash_builder.js          on-demand webpack builder (webpack.flash.js wraps the branch's own config)
 box/flash_railtie.rb, ...     flash mode for Puma, Sidekiq, runner and console
 box/setup.sh, undo.sh         one-time install and full rollback
-test/check.sh                 offline self-test (RUBY=/usr/bin/ruby test/check.sh)
+test/check.sh                 offline self-test (RUBY=/usr/bin/ruby test/check.sh), incl. test/rails_hook_test.rb
 ```
 
 ## Status
