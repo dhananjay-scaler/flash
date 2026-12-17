@@ -14,7 +14,7 @@ CTRL=app/controllers/flash_probe_controller.rb MODEL=app/models/flash_probe.rb R
 LOCALE=config/locales/flash_probe.en.yml INIT=config/initializers/flash_probe.rb
 CSS=frontend/src/apps/base/index.scss SHARED=frontend/src/common/lib/caseUtil.js
 SPROCKETS_CSS=app/assets/stylesheets/master/products/academy_v2.scss SPROCKETS_JS=app/assets/javascripts/shared/turnstile.js
-JS=frontend/src/apps/scaler_landing/pages/index_page/index.js WEBPACK=config/webpack/index.js
+JOB=app/jobs/flash_probe_job.rb JS=frontend/src/apps/scaler_landing/pages/index_page/index.js WEBPACK=config/webpack/index.js
 
 get() { curl -s -K "$AUTH" "$URL$1"; }
 has() { local b; b=$(get "$1"); grep -q -- "$2" <<<"$b"; } # no pipe: grep -q + pipefail fails on a match
@@ -34,7 +34,7 @@ pack_has() { # every packs-flash js/css the page links, grep all of them
   done; return 1
 }
 restore() {
-  git checkout -q -- . && git clean -fdq -- app/controllers/flash_probe_controller.rb app/models/flash_probe.rb "$LOCALE" "$INIT" 2>/dev/null
+  git checkout -q -- . && git clean -fdq -- app/controllers/flash_probe_controller.rb app/models/flash_probe.rb "$JOB" "$LOCALE" "$INIT" 2>/dev/null
   "$F" sync stress-restore > "$LOG/sync-restore" 2>&1 && echo "restored checkout and box (logs: $LOG)"
 }
 trap restore EXIT
@@ -128,12 +128,23 @@ s_gemfile() {
   local t; t=$(now); sync gemfile; wait_code /flash-probe 200 120; local c=$?; grep -q 'restarting web' "$LOG/sync-gemfile" || c=1
   report "Gemfile change (bundle check + web restart)" $c "$(since "$t")"; git checkout -q -- Gemfile
 }
+s_job() { # a job run through flash rails sees each edit (sidekiq stays off on staging flash)
+  local t r ok=1
+  printf 'class FlashProbeJob < ApplicationJob\n  def perform\n    "job=j1"\n  end\nend\n' > "$JOB"
+  t=$(now); sync job1; r=$("$F" rails 'puts FlashProbeJob.perform_now' 2>&1)
+  if grep -q 'job=j1' <<<"$r"; then
+    sed -i.bak 's/j1/j2/' "$JOB" && rm -f "$JOB.bak"; sync job2; r=$("$F" rails 'puts FlashProbeJob.perform_now' 2>&1)
+    grep -q 'job=j2' <<<"$r" && ok=0
+  fi
+  [ "$ok" = 0 ] || echo "    got: $(tail -2 <<<"$r")"
+  report "new job, then edit it, run via flash rails" "$ok" "$(since "$t")"
+}
 s_delete() {
   rm -f "$CTRL" "$MODEL" "$LOCALE" "$INIT"; git checkout -q -- "$ROUTES"
   local t; t=$(now); sync delete; wait_code /flash-probe 404 60; report "delete the probe files (route gone)" $? "$(since "$t")"
 }
 
-all="new_files edit_model locale ruby_error route_edit css sprockets shared_js js_error rapid reload_storm webpack_config initializer gemfile delete"
+all="new_files edit_model locale ruby_error route_edit css sprockets shared_js js_error rapid reload_storm webpack_config initializer gemfile job delete"
 for s in ${*:-$all}; do "s_$s"; done
 echo "---- $pass passed, $fail failed"
 [ "$fail" = 0 ]
