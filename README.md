@@ -74,7 +74,7 @@ flash sync [label] | use <branch|sha> | status | warm <app>... | rails '<ruby>' 
       login | logout | whoami | token create|list|revoke
 ```
 
-Pick the box with `FLASH_STAGING=<n>` (default 12).
+Pick the box with `FLASH_STAGING=<n>` (default 3, the only box running flash).
 
 Migrations are never run by a sync (the slot shares the staging database with others; normal staging deploys skip
 them too). `flash migrate preview` prints the SQL of the pending migrations without applying anything; `up`/`down`

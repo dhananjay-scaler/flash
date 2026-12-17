@@ -25,10 +25,10 @@
 # Token lookup: $FLASH_TOKEN, then $FLASH_TOKEN_FILE, then macOS Keychain, then ~/.config/flash/token.
 # Bots/CI: set FLASH_TOKEN (or FLASH_TOKEN_FILE) from your secret store, plus AWS creds that may port-forward.
 # Code travels from your machine (git objects the box lacks); the box never needs GitHub access.
-# Pick the box with FLASH_STAGING=<n> (default 12).
+# Pick the box with FLASH_STAGING=<n> (default 3, the only box running flash).
 set -euo pipefail
 export AWS_PROFILE=${AWS_PROFILE:-mit-staging} AWS_REGION=us-west-2
-N=${FLASH_STAGING:-12}
+N=${FLASH_STAGING:-3}
 ENV_NAME=scaler-staging-$N
 PORT=$((17700 + N))
 CFG=${XDG_CONFIG_HOME:-$HOME/.config}/flash

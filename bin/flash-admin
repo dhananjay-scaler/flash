@@ -4,10 +4,10 @@
 #   flash-admin update         push changed kit files only and restart just the services they affect
 #   flash-admin run '<cmd>'    run a shell command on the box as root
 #   flash-admin undo           box/undo.sh (restores deployed code), then delete the SSM secrets
-# Pick the box with FLASH_STAGING=<n> (default 12).
+# Pick the box with FLASH_STAGING=<n> (default 3, the only box running flash).
 set -euo pipefail
 export AWS_PROFILE=${AWS_PROFILE:-mit-staging} AWS_REGION=us-west-2
-ENV_NAME=scaler-staging-${FLASH_STAGING:-12}
+ENV_NAME=scaler-staging-${FLASH_STAGING:-3}
 KIT=$(cd "$(dirname "$0")/.." && pwd)
 
 instance() {
@@ -36,7 +36,7 @@ case ${1:-} in
     arn=$(aws sts get-caller-identity --query Arn --output text)
     [[ $arn =~ ^arn:aws:sts::[0-9]{12}:[A-Za-z0-9+=,.@/_-]+$ ]] || { echo "unexpected caller ARN" >&2; exit 1; }
     kit=$(COPYFILE_DISABLE=1 tar --no-xattrs -C "$KIT/box" -czf - . | base64)
-    remote "set -e; mkdir -p /opt/flash; echo '$kit' | base64 -d | tar --no-same-owner -xzf - -C /opt/flash; FLASH_N=${FLASH_STAGING:-12} CONTROL_TOKEN_SHA=$sha CONTROL_TOKEN_ARN=$arn bash /opt/flash/setup.sh" ;;
+    remote "set -e; mkdir -p /opt/flash; echo '$kit' | base64 -d | tar --no-same-owner -xzf - -C /opt/flash; FLASH_N=${FLASH_STAGING:-3} CONTROL_TOKEN_SHA=$sha CONTROL_TOKEN_ARN=$arn bash /opt/flash/setup.sh" ;;
   update)
     kit=$(COPYFILE_DISABLE=1 tar --no-xattrs -C "$KIT/box" -czf - . | base64)
     remote "set -u; cd /opt/flash; [ -f control.rb ] || { echo 'flash not installed here: use install'; exit 1; }
