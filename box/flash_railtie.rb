@@ -231,13 +231,14 @@ module Flash
       names = ActiveSupport::Dependencies.autoloaded_constants.dup
       Rails.application.reloader.reload!
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      failed = names.count do |n|
-        n.constantize && false
-      rescue ScriptError, StandardError
-        true
+      failed = names.reject do |n|
+        n.constantize
+      rescue ScriptError, StandardError => e
+        Rails.logger.info("flash: re-load #{n} failed: #{e.class}: #{e.message.lines.first&.strip}")
+        false
       end
       Rails.logger.info(format('flash: reloaded; re-loaded %d constants in %.1fs (%d failed)', names.size,
-                               Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, failed))
+                               Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, failed.size))
     end
 
     def stamp
