@@ -122,8 +122,19 @@ const { config, knownEntries } = require('./webpack.flash.js')(wanted, (compiler
       owners: stats.compilation.errors.length === j.errors.length ? stats.compilation.errors.map(errorOwners) : j.errors.map(() => null),
       entries: Object.keys(j.entrypoints || {}),
     };
-    building = false;
     log(`built ${last.entries.length} entries in ${last.ms}ms, ${last.errors.length} errors`);
+    // An app can import another app's files (code_editor -> rich_text_editor): install that app's deps too, rebuild.
+    const imported = [...new Set(last.errors.filter((e) => e.includes("Can't resolve"))
+      .map((e) => (e.match(/^\.\/frontend\/src\/apps\/([^/]+)\//) || [])[1]).filter(Boolean))]
+      .map((a) => `frontend/${a}`).filter((n) => appDir(n) && !depsDone.has(appDir(n)));
+    if (imported.length) {
+      log(`installing deps of imported apps: ${imported.join(' ')}`);
+      installDeps(imported);
+      purge = true; // the file cache still holds the failed lookups
+      watching.invalidate();
+      return;
+    }
+    building = false;
     flush();
     // Webpack's cache only grows; restart fresh (systemd) once idle with nobody waiting. wanted.json survives.
     const rss = process.memoryUsage().rss / 1048576;
