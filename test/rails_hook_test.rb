@@ -21,6 +21,7 @@ end
 
 module Webpacker
   class Manifest # just enough of webpacker 4.2's Manifest
+    class MissingEntryError < StandardError; end
     Cfg = Struct.new(:public_manifest_path)
     def initialize(path)
       @path = path
@@ -97,6 +98,10 @@ check[st == 200 && h['X-Flash-Build-Errors'].nil?, 'clean build: page passes, no
 File.write("#{app}public/packs-flash/manifest.json", JSON.dump('entrypoints' => { 'frontend/broken' => { 'js' => ['/packs-flash/js/b.js'] } }))
 st, h, = Flash::BuildGate.new(page['frontend/broken']).call({})
 check[st == 200 && h['X-Flash-Build-Errors'] == '3', 'build with errors: page still served, X-Flash-Build-Errors: 3']
+# Like the app's sources_from_pack_manifest_entrypoints: bare rescue, so a JS-only entry gets no style tag.
+styles = ->(_env) { css = begin; m.call.lookup_pack_with_chunks!('frontend/broken', type: :stylesheet); rescue; nil; end; [200, {}, [css.inspect]] }
+st, _, body = Flash::BuildGate.new(styles).call({})
+check[st == 200 && body.first == 'nil', 'JS-only entry asked for css: page renders without styles (was a 500 on staging-3)']
 st, _, body = Flash::BuildGate.new(page['frontend/missing']).call({})
 check[st == 500 && body.first.include?('resolve'), 'entry missing after build: 500 page shows the webpack error']
 

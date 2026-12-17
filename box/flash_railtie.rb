@@ -164,7 +164,9 @@ module Flash
       # Only the box-built manifest: never let a concurrently evicted entry fall back to the deployed CDN copy.
       data
       type = { javascript: 'js', stylesheet: 'css' }.fetch(pack_type[:type], pack_type[:type].to_s)
-      (@live_entrypoints || {}).dig(name.to_s, type) || raise(BuildFailed, "#{name}\n#{Builder.first_error}")
+      entry = (@live_entrypoints || {})[name.to_s] || raise(BuildFailed, "#{name}\n#{Builder.first_error}")
+      # JS-only entries have no css: raise what webpacker raises, which the app's helper rescues.
+      entry[type] || raise(Webpacker::Manifest::MissingEntryError, "#{name} has no #{type} in #{LIVE}")
     end
 
     def data
