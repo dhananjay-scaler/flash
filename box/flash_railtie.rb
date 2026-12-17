@@ -314,6 +314,7 @@ module Flash
       page(503, "Building #{e.message} on this flash box…", 'This page refreshes by itself when the build is ready.',
            'Refresh' => '3', 'Retry-After' => '3')
     rescue BuildFailed => e
+      Rails.logger.warn("flash: build failed page for #{e.message.lines.first&.strip}")
       page(500, "Frontend build failed for #{e.message.lines.first}", e.message.lines.drop(1).join)
     end
 

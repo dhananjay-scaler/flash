@@ -19,12 +19,16 @@ const ALWAYS = ['frontend/base', 'frontend/styles']; // on every frontend page
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 // One page pulls many entries of a few apps (frontend/scaler_landing/*, frontend/tracking/*): evict per app, not per entry.
 const appOf = (n) => n.split('/').slice(0, 2).join('/');
-function keepRecent(list) {
+// Apps a page asked for within PIN_MS stay even past KEEP: each build rewrites the manifest with only the kept
+// entries, so evicting an app a page is still rendering made that page a 500 (seen with 4 concurrent crawlers).
+const PIN_MS = 60000;
+const askedAt = new Map();
+function keepRecent(list, now = Date.now()) {
   const apps = [];
   return list.filter((n) => {
     const a = appOf(n);
     if (apps.includes(a)) return true;
-    if (apps.length >= KEEP) return false;
+    if (apps.length >= KEEP && !(now - (askedAt.get(a) || 0) < PIN_MS)) return false;
     apps.push(a);
     return true;
   });
@@ -42,6 +46,11 @@ if (process.argv[2] === '--selftest') {
   assert.deepStrictEqual(errorOwners(mod(lazy)).sort(), ['frontend/a/index', 'frontend/b/index'], 'async chunk errors belong to every parent entry');
   assert.deepStrictEqual(errorOwners(mod(a)), ['frontend/a/index']);
   assert.strictEqual(errorOwners({}), null, 'module-less errors count for every page');
+  askedAt.set('frontend/a', 1000);
+  assert.deepStrictEqual(keepRecent(['frontend/e/1', 'frontend/d/1', 'frontend/c/1', 'frontend/b/1', 'frontend/a/1'], 2000),
+    ['frontend/e/1', 'frontend/d/1', 'frontend/c/1', 'frontend/b/1', 'frontend/a/1'], 'app asked for a second ago stays past KEEP');
+  assert.strictEqual(keepRecent(['frontend/e/1', 'frontend/d/1', 'frontend/c/1', 'frontend/b/1', 'frontend/a/1'], 1000 + PIN_MS).length, 4, 'then it can go');
+  askedAt.clear();
   console.log('builder selftest ok');
   process.exit(0);
 }
@@ -154,6 +163,7 @@ function want(names) {
   add.forEach((n) => dropped.delete(n));
   installDeps(names);
   const apps = names.filter((n) => !ALWAYS.includes(n));
+  apps.forEach((n) => askedAt.set(appOf(n), Date.now()));
   if (apps.length) {
     recent = keepRecent([...apps, ...recent.filter((n) => !apps.includes(n))]);
     const before = [...wanted];
