@@ -1,6 +1,7 @@
 # Staging-only flash mode: reload code when switch.sh touches STAMP, instead of restarting Puma/Sidekiq.
 require 'socket'
 require 'json'
+require 'monitor'
 module Flash
   STAMP = '/opt/flash/reload.stamp'.freeze
   CHANGED = '/opt/flash/run/changed.files'.freeze # repo-relative paths from switch.sh; empty = everything
@@ -72,6 +73,14 @@ module Flash
     end
   end
 
+  module SerialAssets
+    LOCK = Monitor.new # reentrant: an asset's lookup recurses into its dependencies
+
+    def find_asset(*args, &block)
+      LOCK.synchronize { super }
+    end
+  end
+
   class Railtie < ::Rails::Railtie
     # Runs right after config/environments/staging.rb, before anything reads these settings.
     initializer 'flash.reload', after: :load_environment_config, before: :load_environment_hook do |app|
@@ -92,7 +101,9 @@ module Flash
       app.config.public_file_server.enabled = true
       app.config.public_file_server.headers = { 'Cache-Control' => 'no-cache' }
       cdn = app.config.action_controller.asset_host || app.config.asset_host
-      app.config.action_controller.asset_host = proc { |source| source.start_with?('/packs-flash/', '/flash-assets/') ? nil : cdn }
+      host = proc { |source| source.start_with?('/packs-flash/', '/flash-assets/') ? nil : cdn }
+      host.define_singleton_method(:to_s) { cdn.to_s } # layouts print asset_host into <link rel="preconnect">
+      app.config.action_controller.asset_host = host
 
       # Sprockets (app/assets): compile live from the code the box runs. nginx serves /assets from disk, where only the
       # deploy's manifest exists, so use /flash-assets (not under the nginx /assets prefix); its (empty) manifest makes the helpers use live digests.
@@ -100,6 +111,8 @@ module Flash
       app.config.assets.prefix = '/flash-assets'
       app.config.assets.debug = false
       app.config.assets.digest = true
+      # Live compiles aren't thread-safe (autoprefixer's ExecJS runtime, Sprockets' caches): one at a time.
+      Sprockets::Base.prepend(Flash::SerialAssets) if defined?(Sprockets::Base)
     end
 
     # Inside ShowExceptions/DebugExceptions so a "still building" signal never becomes a 500 page.
