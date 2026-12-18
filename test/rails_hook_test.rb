@@ -121,6 +121,12 @@ check[st == 500 && body.first.include?('resolve'), 'entry missing after build: 5
 Flash::Builder.send(:remove_const, :WAIT); Flash::Builder.const_set(:WAIT, 0.5)
 st, h, body = Flash::BuildGate.new(page['frontend/slow']).call({})
 check[st == 503 && h['Refresh'] == '3' && body.first.include?('Building frontend/slow'), 'slow build: 503 page that refreshes itself']
+Flash::Builder.send(:remove_const, :WAIT); Flash::Builder.const_set(:WAIT, 10)
+Flash::ReloadGate.pending = true
+t0 = Time.now
+st, = Flash::BuildGate.new(page['frontend/slow']).call({})
+Flash::ReloadGate.pending = false
+check[st == 503 && Time.now - t0 < 1, 'reload queued: a page waiting on a build gives up at once (its read lock held reloads up to 20s)']
 Flash::Builder.send(:remove_const, :SOCK); Flash::Builder.const_set(:SOCK, "#{dir}/none.sock")
 st, = Flash::BuildGate.new(page['frontend/mba']).call({})
 check[st == 503, 'builder down/restarting: 503 refresh page, never the wrong JS']

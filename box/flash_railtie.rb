@@ -162,7 +162,12 @@ module Flash
     def self.ask(line, wait)
       s = UNIXSocket.new(SOCK)
       s.write("#{line}\n")
-      IO.select([s], nil, nil, wait) ? s.gets.to_s.strip : :timeout
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + wait
+      loop do
+        return s.gets.to_s.strip if IO.select([s], nil, nil, 0.25)
+        # A queued reload waits for this request's read lock: give up, the 503 page retries on the new code.
+        return :timeout if ReloadGate.pending || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      end
     rescue Errno::ENOENT, Errno::ECONNREFUSED
       :down
     ensure
@@ -226,6 +231,10 @@ module Flash
   # Requests hold the read lock; the first one that sees a new switch stamp takes the write lock (waiting for the
   # running ones), reloads if a watcher cares about the change, and lets everyone continue on the new code.
   class ReloadGate
+    class << self
+      attr_accessor :pending
+    end
+
     def initialize(app)
       require 'concurrent' # ships with Rails; required here so the offline test loads this file without it
       @app = app
@@ -245,7 +254,9 @@ module Flash
     def reload_if_switched
       return if stamp == @seen
 
+      ReloadGate.pending = true # pages waiting on a build stop waiting, so their read locks don't hold this up
       @lock.with_write_lock do
+        ReloadGate.pending = false
         now = stamp
         next if now == @seen
 
