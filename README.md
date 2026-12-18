@@ -108,5 +108,7 @@ then `flash sync` a master checkout). Measured there on 17-18 Dec 2026:
 - A crawl of 638 GET pages from the public URL: no flash errors; 200 pages median 0.5s, p90 2s. The remaining 500s are
   app bugs on logged-out pages.
 - A reload storm (15 reloads under 4 concurrent clients) and four concurrent crawlers: no 5xx from flash.
+- While a crawl hits every app: Ruby edits live in 2-3s, route edits ~5s, frontend rebuilds 1.5-2.5s on the box. A page
+  waiting on a build when a reload is queued gets the self-refreshing 503 instead of holding the reload up.
 
 Expect rough edges.
