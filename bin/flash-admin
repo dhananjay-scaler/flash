@@ -63,12 +63,20 @@ true" ;;
     seed=$(cd "${2:?clean MIT checkout to seed the new box from}" && pwd); n=${FLASH_STAGING:-3}
     cfg=${XDG_CONFIG_HOME:-$HOME/.config}/flash; state=$cfg/staging-$n.state; log=$cfg/reclaims-$n.log
     say() { echo "$1 $2" > "$state"; echo "$(date -u +%FT%TZ) $1 $2" | tee -a "$log"; }
-    last=
-    (cd "$seed" && FLASH_STAGING=$n "$KIT/bin/flash" rails 'puts 1' >/dev/null 2>&1) && { last=$(instance); say ok "$last"; }
+    # One running instance and EB Ready, else a reclaim or a teammate's rolling deploy (old + new box) is under way.
+    settled() {
+      local ids st
+      ids=$(aws ec2 describe-instances --filters "Name=tag:elasticbeanstalk:environment-name,Values=$ENV_NAME" \
+        Name=instance-state-name,Values=pending,running,shutting-down --query 'Reservations[].Instances[].InstanceId' --output text)
+      st=$(aws elasticbeanstalk describe-environments --environment-names "$ENV_NAME" --query 'Environments[0].Status' --output text)
+      [[ $ids == i-* && $ids != *[[:space:]]* && $st == Ready ]] && echo "$ids"
+    }
+    last=$(settled 2>/dev/null) && (cd "$seed" && FLASH_STAGING=$n "$KIT/bin/flash" rails 'puts 1' >/dev/null 2>&1) && say ok "$last" || last=
     while :; do
-      id=$(instance 2>/dev/null || echo error)
+      id=$(settled 2>/dev/null || echo changing)
       if [[ $id != i-* ]]; then
-        [[ $(cat "$state" 2>/dev/null) == down* ]] || say down "${last:-none}"
+        [[ $(cat "$state" 2>/dev/null) == changing* ]] || say changing "${last:-none}"
+        last=  # an in-place deploy also resets the app dir, so rebuild even if the id comes back unchanged
       elif [ "$id" != "$last" ]; then
         say rebuilding "$id"
         until [[ $(curl -s -o /dev/null -w '%{http_code}' "https://$n.staging.sclr.ac/") =~ ^[1-4] ]]; do sleep 15; done
