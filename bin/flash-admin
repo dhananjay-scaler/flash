@@ -4,6 +4,7 @@
 #   flash-admin update         push changed kit files only and restart just the services they affect
 #   flash-admin run '<cmd>'    run a shell command on the box as root
 #   flash-admin undo           box/undo.sh (restores deployed code), then delete the SSM secrets
+#   flash-admin watch <dir>    follow Spot reclaims: on a new instance, install + seed from <dir>; state in ~/.config/flash/staging-N.state
 # Pick the box with FLASH_STAGING=<n> (default 3, the only box running flash).
 set -euo pipefail
 export AWS_PROFILE=${AWS_PROFILE:-mit-staging} AWS_REGION=us-west-2
@@ -57,8 +58,28 @@ has setup.sh && echo 'setup.sh changed: run install to apply unit/env changes'
 true" ;;
   run)
     remote "${2:?command}" ;;
+  watch)
+    # Spot reclaims swap the instance; rebuild the kit on the new one and record state for agents/harnesses.
+    seed=$(cd "${2:?clean MIT checkout to seed the new box from}" && pwd); n=${FLASH_STAGING:-3}
+    cfg=${XDG_CONFIG_HOME:-$HOME/.config}/flash; state=$cfg/staging-$n.state; log=$cfg/reclaims-$n.log
+    say() { echo "$1 $2" > "$state"; echo "$(date -u +%FT%TZ) $1 $2" | tee -a "$log"; }
+    last=
+    (cd "$seed" && FLASH_STAGING=$n "$KIT/bin/flash" rails 'puts 1' >/dev/null 2>&1) && { last=$(instance); say ok "$last"; }
+    while :; do
+      id=$(instance 2>/dev/null || echo error)
+      if [[ $id != i-* ]]; then
+        [[ $(cat "$state" 2>/dev/null) == down* ]] || say down "${last:-none}"
+      elif [ "$id" != "$last" ]; then
+        say rebuilding "$id"
+        until [[ $(curl -s -o /dev/null -w '%{http_code}' "https://$n.staging.sclr.ac/") =~ ^[1-4] ]]; do sleep 15; done
+        until "$0" install >/dev/null 2>&1; do echo "install failed, retrying" >> "$log"; sleep 30; done
+        until (cd "$seed" && FLASH_STAGING=$n "$KIT/bin/flash" sync exp-restore-master >/dev/null 2>&1); do echo "seed failed, retrying" >> "$log"; sleep 30; done
+        last=$id; say ok "$id"
+      fi
+      sleep 20
+    done ;;
   undo)
     remote "bash /opt/flash/undo.sh" || true
     aws ssm delete-parameters --names "/scaler/staging/$ENV_NAME/flash-npm-token" ;;
-  *) sed -n '2,7p' "$0"; exit 1 ;;
+  *) sed -n '2,8p' "$0"; exit 1 ;;
 esac
