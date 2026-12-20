@@ -63,27 +63,28 @@ true" ;;
     seed=$(cd "${2:?clean MIT checkout to seed the new box from}" && pwd); n=${FLASH_STAGING:-3}
     cfg=${XDG_CONFIG_HOME:-$HOME/.config}/flash; state=$cfg/staging-$n.state; log=$cfg/reclaims-$n.log
     say() { echo "$1 $2" > "$state"; echo "$(date -u +%FT%TZ) $1 $2" | tee -a "$log"; }
-    # One running instance and EB Ready, else a reclaim or a teammate's rolling deploy (old + new box) is under way.
+    # "<instance> <app version>" once settled; "changing" while a reclaim or a deploy (rolling or in place) is under way.
+    # A failed AWS call prints nothing and is skipped, so a blip doesn't trigger a rebuild.
     settled() {
-      local ids st
+      local ids env
       ids=$(aws ec2 describe-instances --filters "Name=tag:elasticbeanstalk:environment-name,Values=$ENV_NAME" \
-        Name=instance-state-name,Values=pending,running,shutting-down --query 'Reservations[].Instances[].InstanceId' --output text)
-      st=$(aws elasticbeanstalk describe-environments --environment-names "$ENV_NAME" --query 'Environments[0].Status' --output text)
-      [[ $ids == i-* && $ids != *[[:space:]]* && $st == Ready ]] && echo "$ids"
+        Name=instance-state-name,Values=pending,running,shutting-down --query 'Reservations[].Instances[].InstanceId' --output text) || return 1
+      env=$(aws elasticbeanstalk describe-environments --environment-names "$ENV_NAME" \
+        --query 'Environments[0].[Status,VersionLabel]' --output text) || return 1
+      if [[ $ids == i-* && $ids != *[[:space:]]* && $env == Ready* ]]; then echo "$ids ${env#Ready}" | tr -s '[:space:]' ' '; else echo changing; fi
     }
-    last=$(settled 2>/dev/null) && (cd "$seed" && FLASH_STAGING=$n "$KIT/bin/flash" rails 'puts 1' >/dev/null 2>&1) && say ok "$last" || last=
+    last=$(settled 2>/dev/null) && [[ $last == i-* ]] && (cd "$seed" && FLASH_STAGING=$n "$KIT/bin/flash" rails 'puts 1' >/dev/null 2>&1) && say ok "$last" || last=
     while :; do
-      id=$(settled 2>/dev/null || echo changing)
-      if [[ $id != i-* ]]; then
+      if ! now=$(settled 2>/dev/null); then sleep 20; continue; fi
+      if [ "$now" = changing ]; then
         [[ $(cat "$state" 2>/dev/null) == changing* ]] || say changing "${last:-none}"
-        last=  # an in-place deploy also resets the app dir, so rebuild even if the id comes back unchanged
-      elif [ "$id" != "$last" ]; then
-        say rebuilding "$id"
+      elif [ "$now" != "$last" ]; then
+        say rebuilding "$now"
         until [[ $(curl -s -o /dev/null -w '%{http_code}' "https://$n.staging.sclr.ac/") =~ ^[1-4] ]]; do sleep 15; done
         until out=$("$0" install 2>&1); do printf 'install failed, retrying:\n%s\n' "$(tail -5 <<<"$out")" >> "$log"; sleep 30; done
         until out=$(cd "$seed" && FLASH_STAGING=$n "$KIT/bin/flash" sync exp-restore-master 2>&1 | tr '\r' '\n'; exit "${PIPESTATUS[0]}"); do
           printf 'seed failed, retrying:\n%s\n' "$(grep -v '^[[:space:]]*$' <<<"$out" | tail -8)" >> "$log"; sleep 30; done
-        last=$id; say ok "$id"
+        last=$now; say ok "$now"
       fi
       sleep 20
     done ;;
