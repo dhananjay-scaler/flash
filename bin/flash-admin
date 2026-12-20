@@ -80,8 +80,9 @@ true" ;;
       elif [ "$id" != "$last" ]; then
         say rebuilding "$id"
         until [[ $(curl -s -o /dev/null -w '%{http_code}' "https://$n.staging.sclr.ac/") =~ ^[1-4] ]]; do sleep 15; done
-        until "$0" install >/dev/null 2>&1; do echo "install failed, retrying" >> "$log"; sleep 30; done
-        until (cd "$seed" && FLASH_STAGING=$n "$KIT/bin/flash" sync exp-restore-master >/dev/null 2>&1); do echo "seed failed, retrying" >> "$log"; sleep 30; done
+        until out=$("$0" install 2>&1); do printf 'install failed, retrying:\n%s\n' "$(tail -5 <<<"$out")" >> "$log"; sleep 30; done
+        until out=$(cd "$seed" && FLASH_STAGING=$n "$KIT/bin/flash" sync exp-restore-master 2>&1 | tr '\r' '\n'; exit "${PIPESTATUS[0]}"); do
+          printf 'seed failed, retrying:\n%s\n' "$(grep -v '^[[:space:]]*$' <<<"$out" | tail -8)" >> "$log"; sleep 30; done
         last=$id; say ok "$id"
       fi
       sleep 20
