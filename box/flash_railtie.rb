@@ -2,6 +2,7 @@
 require 'socket'
 require 'json'
 require 'monitor'
+require 'set'
 module Flash
   STAMP = '/opt/flash/reload.stamp'.freeze
   CHANGED = '/opt/flash/run/changed.files'.freeze # repo-relative paths from switch.sh; empty = everything
@@ -77,7 +78,7 @@ module Flash
   # constraints: Bar.new); MIT's only mount gem classes, and the redraw was ~1s of each Ruby edit.
   module RoutesWhenChanged
     class << self
-      attr_accessor :dirty
+      attr_accessor :dirty, :sub_routes
     end
 
     def execute
@@ -86,6 +87,84 @@ module Flash
       RoutesWhenChanged.dirty = false
       @flash_drawn = true
       super
+    end
+  end
+
+  # Rails 5.2 removes and redefines every *_path/*_url method on each redraw. Those modules are included in every
+  # controller and view class, so on Ruby 2.5 each call clears method caches across all of them: after a crawl a
+  # redraw took 10s+ (1.4s fresh). Keep the methods; each looks up its route's helper by name at call time, and only
+  # names that appear or disappear touch the modules.
+  # Namespaces (parents of other loaded names) and names whose parent is not reloaded (a gem's module), in load order.
+  def self.rewarm_set(names)
+    known = names.to_set
+    parents = names.map { |n| n.rpartition('::').first }.to_set
+    names.select do |n|
+      parent = n.rpartition('::').first
+      parents.include?(n) || (!parent.empty? && !known.include?(parent))
+    end
+  end
+
+  module StableRouteHelpers
+    def clear!
+      flash_helpers.clear
+      @routes.clear
+      @path_helpers.clear
+      @url_helpers.clear
+    end
+
+    def add(name, route)
+      path_name = :"#{name}_path"
+      url_name = :"#{name}_url"
+      routes[name.to_sym] = route
+      rs = ActionDispatch::Routing::RouteSet
+      flash_helpers[path_name] = rs::NamedRouteCollection::UrlHelper.create(route, route.defaults, name, rs::PATH)
+      flash_helpers[url_name] = rs::NamedRouteCollection::UrlHelper.create(route, route.defaults, name, rs::UNKNOWN)
+      flash_define(@path_helpers_module, path_name)
+      flash_define(@url_helpers_module, url_name)
+      @path_helpers << path_name
+      @url_helpers << url_name
+    end
+    alias_method :[]=, :add # Rails' aliases point at its own add/clear!; RouteSet calls these
+    alias_method :clear, :clear!
+
+    # After a redraw: helpers whose route is gone stop existing, as with Rails' own clear!.
+    def flash_prune
+      gone = flash_defined.keys.reject { |n| flash_helpers.key?(n) }
+      gone.each { |n| flash_defined.delete(n).send(:remove_method, n) }
+    end
+
+    private
+
+    def flash_helpers
+      @flash_helpers ||= {}
+    end
+
+    def flash_defined
+      @flash_defined ||= {}
+    end
+
+    def flash_define(mod, name)
+      return if flash_defined.key?(name)
+
+      helpers = flash_helpers
+      mod.send(:remove_method, name) if (mod.instance_method(name).owner == mod rescue false) # Ruby 2.5: no method_defined?(n, false)
+      mod.module_eval do
+        define_method(name) do |*args|
+          last = args.last
+          options = case last
+                    when Hash then args.pop
+                    when ActionController::Parameters then args.pop.to_h
+                    end
+          helpers.fetch(name).call self, args, options
+        end
+      end
+      flash_defined[name] = mod
+    end
+  end
+
+  module PruneRouteHelpers
+    def finalize!
+      super.tap { named_routes.flash_prune if named_routes.respond_to?(:flash_prune) }
     end
   end
 
@@ -109,9 +188,12 @@ module Flash
       app.config.action_view.cache_template_loading = true
       # MIT's routes.rb instance_evals config/routes/**; Rails only watches routes.rb. Firing the reloader re-runs routes.
       sub_routes = Trigger.new([], "#{APP}config/routes" => ['rb']) { RoutesWhenChanged.dirty = true }
+      RoutesWhenChanged.sub_routes = sub_routes
       app.reloaders << sub_routes
       app.reloader.to_run { sub_routes.execute_if_updated }
       app.routes_reloader.singleton_class.prepend(RoutesWhenChanged)
+      ActionDispatch::Routing::RouteSet::NamedRouteCollection.prepend(StableRouteHelpers)
+      ActionDispatch::Routing::RouteSet.prepend(PruneRouteHelpers)
       app.executor.to_run { Flash::ViewCache.check }
 
       # Flash frontend: /packs-flash/* is built on this box, so serve it here (nginx proxies everything) and keep it relative.
@@ -255,35 +337,94 @@ module Flash
       return if stamp == @seen
 
       ReloadGate.pending = true # pages waiting on a build stop waiting, so their read locks don't hold this up
+      asked = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       @lock.with_write_lock do
         ReloadGate.pending = false
+        Rails.logger.info(format('flash: waited %.1fs for in-flight requests', Process.clock_gettime(Process::CLOCK_MONOTONIC) - asked))
         now = stamp
         next if now == @seen
 
-        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        updated = Rails.application.reloaders.map(&:updated?).any?
-        Rails.logger.info(format('flash: change check %.1fs', Process.clock_gettime(Process::CLOCK_MONOTONIC) - t))
-        reload_and_rewarm if updated
+        updated = Rails.application.reloaders.select(&:updated?)
+        routes = [RoutesWhenChanged.sub_routes, Rails.application.routes_reloader].compact
+        if updated.any? && (updated - routes).empty?
+          redraw_routes(updated)
+        elsif updated.any?
+          reload_and_rewarm
+        end
         @seen = now
       end
     end
 
-    # Load again, by full name and before any request resumes, what was loaded before the reload. A request's own
-    # lookup can start from a stale parent module (namespaces spread over app/modules, app/services, ... or nested in
-    # a gem's module) and fail with "expected ... to define it"; a full-name lookup always starts fresh.
-    def reload_and_rewarm
-      names = ActiveSupport::Dependencies.autoloaded_constants.dup
+    # Samples this thread's stack every 20ms; logs the hottest frames when the block takes over 2s.
+    def profile_slow(what, over = 2)
+      me = Thread.current
+      hits = Hash.new(0)
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      Rails.application.reloader.reload!
-      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      failed = names.reject do |n|
-        n.constantize
-      rescue ScriptError, StandardError => e
-        Rails.logger.info("flash: re-load #{n} failed: #{e.class}: #{e.message.lines.first&.strip}")
-        false
+      sampler = Thread.new do
+        loop do
+          sleep 0.02
+          bt = me.backtrace || []
+          f = bt.find { |l| l.include?('/gems/') && !l.include?('/flash_railtie') } || bt.first
+          hits["#{f.to_s.sub(%r{.*/gems/}, '')[0, 120]} @ #{bt.first.to_s.sub(%r{.*/(gems|current)/}, '')[0, 100]}"] += 1
+        end
       end
-      Rails.logger.info(format('flash: reloaded in %.1fs; re-loaded %d constants in %.1fs (%d failed)', t - t0,
-                               names.size, Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, failed.size))
+      yield
+    ensure
+      sampler&.kill
+      took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      if took > over
+        top = hits.sort_by { |_, n| -n }.first(6).map { |f, n| "#{n}x #{f}" }.join(' | ')
+        Rails.logger.warn(format('flash: %s slow (%.1fs), hottest: %s', what, took, top))
+      end
+    end
+
+    def gc_note(before)
+      now = GC.stat
+      format('(gc: %d major, %d minor; %dk live slots)', now[:major_gc_count] - before[:major_gc_count],
+             now[:minor_gc_count] - before[:minor_gc_count], now[:heap_live_slots] / 1000)
+    end
+
+    # Only routes files changed: redraw them and keep every loaded class (~1.2s instead of ~2.5s with unload + re-load).
+    def redraw_routes(updated)
+      gc = GC.stat
+      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      routes = Rails.application.routes_reloader
+      (updated - [routes]).each(&:execute) # sub-files first: marks routes dirty
+      profile_slow('routes redraw') { routes.execute }
+      Flash::ViewCache.check
+      Rails.logger.info(format('flash: routes redrawn in %.1fs (classes kept) %s', Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, gc_note(gc)))
+    end
+
+    # Load again, by full name and before any request resumes, the namespaces loaded before the reload. A request's
+    # own lookup can start from a stale parent module (namespaces spread over app/modules, app/services, ... or nested
+    # in a gem's module) and fail with "expected ... to define it"; a full-name lookup always starts fresh. Leaf
+    # classes autoload on first use as in plain Rails dev: re-loading all ~1700 took 2.3s in a warm process.
+    def reload_and_rewarm
+      loaded = ActiveSupport::Dependencies.autoloaded_constants.dup
+      names = Flash.rewarm_set(loaded)
+      gc = GC.stat
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      me = Thread.current
+      watchdog = Thread.new do
+        sleep 2
+        (Thread.list - [me, Thread.current]).each do |th|
+          top = (th.backtrace || []).reject { |l| l.include?('/monitor.rb') }.first(4).join(' <- ')
+          Rails.logger.warn("flash: reload slow; thread #{th.name || th.object_id} #{th.status}: #{top}")
+        end
+      end
+      profile_slow('reload!', 1) { Rails.application.reloader.reload! }
+      watchdog.kill
+      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      failed = profile_slow('re-load') do
+        names.reject do |n|
+          n.constantize
+        rescue ScriptError, StandardError => e
+          Rails.logger.info("flash: re-load #{n} failed: #{e.class}: #{e.message.lines.first&.strip}")
+          false
+        end
+      end
+      Rails.logger.info(format('flash: reloaded in %.1fs; re-loaded %d of %d constants in %.1fs (%d failed)', t - t0,
+                               names.size, loaded.size, Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, failed.size) + ' ' + gc_note(gc))
     end
 
     def stamp

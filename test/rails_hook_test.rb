@@ -146,4 +146,7 @@ check[draws == 2, 'routes: routes.rb changed, redraw']
 routes.changed = false; Flash::RoutesWhenChanged.dirty = true; routes.execute; routes.execute
 check[draws == 3, 'routes: sub-file changed, redraw once']
 
+warm = Flash.rewarm_set(%w[User EventGroups EventGroups::Constants EventGroups::Show Recaptcha::V3::Constants Admin::Panel])
+check[warm == %w[EventGroups Recaptcha::V3::Constants Admin::Panel], "re-warm: namespaces and gem-parented names only, leaf classes autoload (got #{warm.inspect})"]
+
 exit(fail_count.zero? ? 0 : 1)
