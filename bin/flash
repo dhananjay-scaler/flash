@@ -180,7 +180,8 @@ api() { # method path [curl args...]
   body=$(mktemp)
   # Headers from a 0600 file, not argv: the token would otherwise show in `ps` to every local user.
   hdr=$(umask 077; mktemp); printf 'X-Flash-Token: %s\nX-Flash-Identity: %s\n' "$t" "$id" > "$hdr"
-  code=$(curl -sS -X "$m" -H @"$hdr" -o "$body" -w '%{http_code}' "$@" "http://127.0.0.1:$PORT$p") || true
+  # Connection: close: through the SSM tunnel a keep-alive response (GET /blobs, 870 KB) never arrives; each call is its own curl anyway.
+  code=$(curl -sS -X "$m" -H @"$hdr" -H 'Connection: close' -o "$body" -w '%{http_code}' "$@" "http://127.0.0.1:$PORT$p") || true
   rm -f "$hdr"; cat "$body"; rm -f "$body"
   [ "$code" = 401 ] && die "rejected by $ENV_NAME: token unknown/expired/revoked, not allowed for this command, or bound to another AWS identity (see: flash logs audit as admin). Run 'flash login'."
   [ "$code" = 200 ]
